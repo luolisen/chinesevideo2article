@@ -16,7 +16,7 @@ Video -> ffmpeg 音频 -> MLX Whisper 带时间戳 transcript
 - macOS 26.6.2 / Apple Silicon arm64 / 16 GB RAM
 - Python 3.12.14（`uv` 创建）
 - Homebrew `ffmpeg 9.0.1`
-- `mlx-whisper 0.4.3` / `mlx 0.32.1`
+- `mlx-whisper 0.4.3` / `mlx-lm 0.31.3` / `mlx 0.32.1`
 - PyTorch MPS 可用；最终运行脚本不依赖 PyTorch API
 
 ## 安装
@@ -29,9 +29,9 @@ uv pip install --python /Users/alan/English2Meaning/.venv/bin/python -r /Users/a
 
 首次运行会从 Hugging Face 下载 `mlx-community/whisper-large-v3-turbo`，权重约 1.61 GB；之后复用本机 Hugging Face 缓存。
 
-## 两步运行
+## 自动运行
 
-第一步只做音频、ASR 和视觉选择 prompt：
+默认命令完成完整最小链路：音频提取、Whisper、local visual selector、校验、定点截帧和 bundle：
 
 ```bash
 /Users/alan/English2Meaning/.venv/bin/python \
@@ -40,7 +40,12 @@ uv pip install --python /Users/alan/English2Meaning/.venv/bin/python -r /Users/a
   --output /Users/alan/English2Meaning/runs/my-video
 ```
 
-把生成的 `visual_selection_prompt.md` 交给 ChatGPT 或其他 LLM，让它只返回约定的 JSON 数组；保存为 `visual-points.json`，形状如下：
+默认 selector 实际使用：
+
+- 模型：`mlx-community/Qwen3-4B-Instruct-2507-4bit`
+- runtime：`mlx-lm 0.31.3`
+- 本机模型目录占用约 2.1G；Hub 权重文件元数据为 2,263,022,417 bytes
+- 输出仍是当前既有 points 契约，不增加字段：
 
 ```json
 [
@@ -48,7 +53,29 @@ uv pip install --python /Users/alan/English2Meaning/.venv/bin/python -r /Users/a
 ]
 ```
 
-第二步复用同一个输入视频和输出目录，生成每个点前后各一张截图：
+selector 会把通过校验的结果写成 `visual-points.json`，然后默认每个点截取前后各一张截图。
+
+## 调试和兼容运行
+
+只做音频、ASR、transcript 和 prompt，不运行 selector：
+
+```bash
+/Users/alan/English2Meaning/.venv/bin/python \
+  /Users/alan/English2Meaning/pipeline.py /path/to/input-video.mp4 \
+  --output /Users/alan/English2Meaning/runs/my-video \
+  --asr-only
+```
+
+只复用已有 transcript 重新跑 selector，不重新跑 Whisper：
+
+```bash
+/Users/alan/English2Meaning/.venv/bin/python \
+  /Users/alan/English2Meaning/pipeline.py /path/to/input-video.mp4 \
+  --output /Users/alan/English2Meaning/runs/my-video \
+  --selector-only --force
+```
+
+只用手工或外部 LLM 返回的既有 points JSON 截帧，保留原有两阶段兼容路径：
 
 ```bash
 /Users/alan/English2Meaning/.venv/bin/python \
@@ -59,7 +86,17 @@ uv pip install --python /Users/alan/English2Meaning/.venv/bin/python -r /Users/a
   --force
 ```
 
-`--force` 在已有相同视频、模型和语言的 `transcript.json` 时会复用已有 ASR 结果，只重新读取 points 并截帧。
+只复用已有 transcript 和 points 截帧，不运行 ASR：
+
+```bash
+/Users/alan/English2Meaning/.venv/bin/python \
+  /Users/alan/English2Meaning/pipeline.py /path/to/input-video.mp4 \
+  --output /Users/alan/English2Meaning/runs/my-video \
+  --points /path/to/visual-points.json \
+  --frames-only --force
+```
+
+`--force` 在已有相同视频、模型和语言的 `transcript.json` 时会复用音频和 ASR 结果。`--no-selector` 等同于只生成旧式 prompt；默认不需要人工复制 prompt 或 JSON。
 
 默认偏移是 `-2,0,2` 秒；可用 `--offsets -5,0,5` 调整。脚本会拒绝超出视频范围的时间点，不会自动添加更多候选。
 
@@ -68,7 +105,9 @@ uv pip install --python /Users/alan/English2Meaning/.venv/bin/python -r /Users/a
 - `audio-16khz-mono.wav`：ffmpeg 抽出的 ASR 输入
 - `transcript.json`：`segments[].start/end/text` 与 `segments[].words[].start/end`
 - `transcript.txt`：便于阅读的带时间段文本
-- `visual_selection_prompt.md`：交给 LLM 的最小选择契约
+- `visual_selection_prompt.md`：selector contract；时间戳使用数值秒
+- `visual-points.json`：local selector 返回并通过校验的 points
+- `selector.json`：实际模型、runtime、耗时和点数
 - `frames/`：定点 JPG 截图
 - `frames.json`：每个点、偏移、实际截取时间和文件路径
 - `analysis_bundle.md`：交给多模态模型时的文件清单
@@ -86,7 +125,10 @@ Qwen 初次使用 `max_new_tokens=512` 时出现中后段截断；按官方长�
 
 ## 已验证的端到端输出
 
-`runs/e2e-api/` 是用同一测试视频、3 个 visual points、默认 `-2,0,2` 偏移生成的最终样例。它包含 transcript、prompt、points 对应的 9 张截图和 `frames.json` manifest。
-本样例的 points 文件是用于验证截帧契约的测试 fixture；没有在本机额外部署 selector LLM，实际使用时把 `visual_selection_prompt.md` 交给你选择的 ChatGPT/LLM 即可。
+`runs/e2e-api/` 是 baseline 的手工 points fixture 样例，包含 3 个点和 9 张截图。
+
+`runs/phase2-api/` 是接入 local selector 后的自动样例：同一 204.594 秒 API 视频得到 44 个 transcript segments、5 个 points 和 15 张截图；points 均通过既有 `time_s/reason/confidence` 校验。
+
+本地 selector 的当前 warm-run 记录：模型加载约 1.3–2.8 秒，生成约 10–12 秒；`/usr/bin/time -l` 记录的最大常驻内存约 2.86 GB，峰值 footprint 约 3.79 GB。第一次下载不计入上述推理时间。
 
 本地测试视频、音频、模型缓存和 `runs/` 生成物只用于验证，baseline 提交中不包含这些文件；它们仍保留在本机的 `/Users/alan/English2Meaning` 目录。

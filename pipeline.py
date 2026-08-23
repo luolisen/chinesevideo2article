@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Minimal Video -> ASR -> visual points -> frames pipeline.
+"""Minimal Video -> ASR -> local visual selector -> frames pipeline.
 
-The visual-point selection is deliberately an input contract: the script writes
-an LLM-ready prompt, and accepts the model's JSON response on the next run.
-This keeps the local runtime limited to ffmpeg and one ASR model.
+The existing manual points JSON flow remains compatible. With no ``--points``
+argument, the default path now runs one local MLX-LM selector and writes the
+same points contract before extracting frames.
 """
 
 from __future__ import annotations
@@ -22,7 +22,9 @@ from typing import Any
 
 
 DEFAULT_MODEL = "mlx-community/whisper-large-v3-turbo"
+DEFAULT_SELECTOR_MODEL = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
 MAX_VISUAL_POINTS = 8
+DEFAULT_SELECTOR_MAX_TOKENS = 512
 
 
 def run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -130,11 +132,6 @@ def write_transcript_text(path: Path, segments: list[dict[str, Any]]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def timestamp_label(seconds: float) -> str:
-    minutes, remainder = divmod(max(seconds, 0.0), 60.0)
-    return f"{int(minutes):02d}:{remainder:05.2f}"
-
-
 def write_selection_prompt(
     path: Path,
     video: Path,
@@ -142,7 +139,7 @@ def write_selection_prompt(
     segments: list[dict[str, Any]],
 ) -> None:
     transcript_lines = [
-        f"- [{timestamp_label(s['start'])} - {timestamp_label(s['end'])}] {s['text']}"
+        f"- [start_s={s['start']:.2f}, end_s={s['end']:.2f}] {s['text']}"
         for s in segments
         if s["text"]
     ]
@@ -153,11 +150,17 @@ Duration: `{duration:.3f}` seconds
 
 Choose at most {MAX_VISUAL_POINTS} moments where the spoken transcript alone is
 unlikely to recover important visual information. Prefer charts, diagrams,
-screen/UI changes, code, slides, maps, or explicit references such as
-\"as you can see\". Do not select ordinary narration just because it is
-interesting. Use the time inside the relevant transcript segment; the local
+screen/UI changes, code, slides, maps, drop-down menus, interfaces, logos, or
+explicit references such as \"as you can see\", \"on the left\", or \"this shows\".
+Treat those concrete visual terms as strong cues. Do not select ordinary narration just because it is
+interesting. Use the numeric seconds printed in the transcript; do not convert
+them to MM:SS. Use the time inside the relevant transcript segment; the local
 script will extract frames at that time minus 2 seconds, at that time, and plus
-2 seconds.
+2 seconds. Read the entire transcript before answering and do not stop after
+the first point. A visual point needs a concrete on-screen artifact or visual
+transition that spoken words do not fully recover; abstract explanations and
+general narration are not enough. When a segment introduces a concrete visual
+object, prefer that segment's `start_s`.
 
 Return only a JSON array. Every item must use this exact shape:
 
@@ -170,35 +173,30 @@ Return only a JSON array. Every item must use this exact shape:
 `time_s` must be between 0 and {duration:.3f}. `confidence` is optional and
 must be between 0 and 1. If no visual point is justified, return `[]`.
 
-## Timestamped transcript
+## Timestamped transcript (all times are numeric seconds)
 
 """ + "\n".join(transcript_lines) + "\n"
     path.write_text(content, encoding="utf-8")
 
 
-def load_points(path: Path, duration: float) -> list[dict[str, Any]]:
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"无法读取 visual points JSON：{path}: {exc}") from exc
-
+def normalize_points(raw: Any, duration: float) -> list[dict[str, Any]]:
     if isinstance(raw, dict):
         raw = raw.get("points")
     if not isinstance(raw, list):
-        raise SystemExit("visual points JSON 必须是数组，或包含 points 数组的对象")
+        raise ValueError("visual points JSON 必须是数组，或包含 points 数组的对象")
     if len(raw) > MAX_VISUAL_POINTS:
-        raise SystemExit(f"visual points 最多 {MAX_VISUAL_POINTS} 个")
+        raise ValueError(f"visual points 最多 {MAX_VISUAL_POINTS} 个")
 
     points: list[dict[str, Any]] = []
     for index, item in enumerate(raw):
         if not isinstance(item, dict):
-            raise SystemExit(f"第 {index + 1} 个 visual point 不是对象")
+            raise ValueError(f"第 {index + 1} 个 visual point 不是对象")
         try:
             time_s = as_float(item.get("time_s"), f"points[{index}].time_s")
         except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
+            raise ValueError(str(exc)) from exc
         if time_s < 0 or time_s > duration:
-            raise SystemExit(
+            raise ValueError(
                 f"points[{index}].time_s={time_s} 超出视频范围 0..{duration:.3f}"
             )
         point: dict[str, Any] = {"time_s": time_s}
@@ -208,12 +206,23 @@ def load_points(path: Path, duration: float) -> list[dict[str, Any]]:
             try:
                 confidence = as_float(item["confidence"], f"points[{index}].confidence")
             except ValueError as exc:
-                raise SystemExit(str(exc)) from exc
+                raise ValueError(str(exc)) from exc
             if not 0 <= confidence <= 1:
-                raise SystemExit(f"points[{index}].confidence 必须在 0..1 之间")
+                raise ValueError(f"points[{index}].confidence 必须在 0..1 之间")
             point["confidence"] = confidence
         points.append(point)
     return sorted(points, key=lambda point: point["time_s"])
+
+
+def load_points(path: Path, duration: float) -> list[dict[str, Any]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"无法读取 visual points JSON：{path}: {exc}") from exc
+    try:
+        return normalize_points(raw, duration)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def parse_offsets(value: str) -> tuple[float, ...]:
@@ -297,7 +306,12 @@ def extract_frames(
     return manifest
 
 
-def write_bundle(path: Path, transcript: dict[str, Any], manifest: dict[str, Any] | None) -> None:
+def write_bundle(
+    path: Path,
+    transcript: dict[str, Any],
+    manifest: dict[str, Any] | None,
+    selector: dict[str, Any] | None = None,
+) -> None:
     lines = [
         "# English2Meaning analysis bundle",
         "",
@@ -310,14 +324,20 @@ def write_bundle(path: Path, transcript: dict[str, Any], manifest: dict[str, Any
         "",
         "- `transcript.txt`: readable timestamped transcript",
         "- `transcript.json`: segment and word timestamps",
-        "- `visual_selection_prompt.md`: prompt to give to an LLM",
+        "- `visual_selection_prompt.md`: the visual-point selection contract",
     ]
+    if selector is not None:
+        lines.extend(
+            [
+                "- `visual-points.json`: validated points returned by the local selector",
+                "- `selector.json`: selector model and timing metadata",
+            ]
+        )
     if manifest is None:
         lines.extend(
             [
                 "",
-                "No points JSON was supplied, so no frames were extracted yet.",
-                "After an LLM returns the JSON array, rerun with `--points points.json`.",
+                "No frames were extracted in this run.",
             ]
         )
     else:
@@ -351,7 +371,38 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--points",
         type=Path,
-        help="LLM 返回的 visual points JSON；省略时只生成选择 prompt",
+        help="手工提供的既有 visual points JSON；省略时默认自动运行本地 selector",
+    )
+    parser.add_argument(
+        "--selector-model",
+        default=os.environ.get("E2M_SELECTOR_MODEL", DEFAULT_SELECTOR_MODEL),
+        help=f"MLX-LM selector 模型或本地目录（默认：{DEFAULT_SELECTOR_MODEL}）",
+    )
+    parser.add_argument(
+        "--selector-max-tokens",
+        type=int,
+        default=DEFAULT_SELECTOR_MAX_TOKENS,
+        help=f"selector 最大生成 token 数（默认：{DEFAULT_SELECTOR_MAX_TOKENS}）",
+    )
+    parser.add_argument(
+        "--no-selector",
+        action="store_true",
+        help="只完成音频、ASR 和 prompt，不运行本地 selector 或截帧",
+    )
+    parser.add_argument(
+        "--asr-only",
+        action="store_true",
+        help="只完成音频和 transcript；可与 --force 一起复用缓存",
+    )
+    parser.add_argument(
+        "--selector-only",
+        action="store_true",
+        help="只复用已有 transcript 运行本地 selector，不截帧",
+    )
+    parser.add_argument(
+        "--frames-only",
+        action="store_true",
+        help="只复用已有 transcript 和 --points 截帧，不运行 ASR",
     )
     parser.add_argument(
         "--offsets",
@@ -368,6 +419,24 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.selector_only and args.points is not None:
+        raise SystemExit("--selector-only 不与 --points 一起使用")
+    if args.frames_only and args.points is None:
+        raise SystemExit("--frames-only 必须同时提供 --points <points.json>")
+    if args.frames_only and (args.selector_only or args.asr_only or args.no_selector):
+        raise SystemExit("--frames-only 不能与 --selector-only、--asr-only 或 --no-selector 一起使用")
+    if args.selector_only and (args.asr_only or args.no_selector):
+        raise SystemExit("--selector-only 不能与 --asr-only 或 --no-selector 一起使用")
+    if args.asr_only and args.points is not None:
+        raise SystemExit("--asr-only 不与 --points 一起使用")
+    if args.no_selector and args.points is not None:
+        raise SystemExit("--no-selector 不与 --points 一起使用")
+    if args.selector_max_tokens < 1:
+        raise SystemExit("--selector-max-tokens 必须是正整数")
+    if args.selector_only or args.frames_only:
+        if not args.force:
+            raise SystemExit("--selector-only 和 --frames-only 都要求 --force，以明确复用已有输出")
+
     video = args.video.expanduser().resolve()
     if not video.is_file():
         raise SystemExit(f"找不到输入视频：{video}")
@@ -387,7 +456,7 @@ def main() -> int:
 
     transcript: dict[str, Any] | None = None
     elapsed = 0.0
-    can_reuse = args.points is not None and args.force and transcript_json_path.is_file() and audio.is_file()
+    can_reuse = args.force and transcript_json_path.is_file() and audio.is_file()
     if can_reuse:
         try:
             candidate = json.loads(transcript_json_path.read_text(encoding="utf-8"))
@@ -402,10 +471,15 @@ def main() -> int:
         ):
             transcript = candidate
             duration = float(candidate["duration_s"])
-            print("[1/4] 复用输出目录中已有的音频和 transcript")
+            print("[1/5] 复用输出目录中已有的音频和 transcript", flush=True)
+
+    if (args.selector_only or args.frames_only) and transcript is None:
+        raise SystemExit(
+            "输出目录中没有可复用的 transcript/audio，先完成一次普通运行后再使用该调试模式"
+        )
 
     if transcript is None:
-        print(f"[1/4] 提取音频：{audio}")
+        print(f"[1/5] 提取音频：{audio}", flush=True)
         extract_audio(ffmpeg, video, audio)
 
         try:
@@ -416,7 +490,7 @@ def main() -> int:
                 "uv pip install --python /Users/alan/English2Meaning/.venv/bin/python mlx-whisper"
             ) from exc
 
-        print(f"[2/4] 本地 ASR：{args.model}")
+        print(f"[2/5] 本地 ASR：{args.model}", flush=True)
         started = time.monotonic()
         result = mlx_whisper.transcribe(
             str(audio),
@@ -444,32 +518,116 @@ def main() -> int:
         segments = transcript["segments"]
         elapsed = float(transcript.get("asr_elapsed_s", 0.0))
 
-    print(f"[3/4] 写入视觉选择 prompt：{prompt_path}")
+    print(f"[3/5] 写入视觉选择 prompt：{prompt_path}", flush=True)
     write_selection_prompt(prompt_path, video, duration, segments)
 
+    selector_meta: dict[str, Any] | None = None
     manifest = None
+    if args.asr_only or args.no_selector:
+        write_bundle(output_dir / "analysis_bundle.md", transcript, manifest)
+        print("[4/5] 已按调试模式停止：未运行 selector，也未截帧", flush=True)
+        print(f"完成：{output_dir}", flush=True)
+        print(f"transcript segments: {len(segments)}; ASR seconds: {elapsed:.2f}", flush=True)
+        return 0
+
     if args.points is not None:
         points = load_points(args.points.expanduser().resolve(), duration)
-        print(f"[4/4] 定点截帧：{len(points)} 个点 × {len(parse_offsets(args.offsets))} 张")
-        manifest = extract_frames(
-            ffmpeg,
-            video,
-            output_dir,
-            points,
-            parse_offsets(args.offsets),
-            duration,
+        print(
+            f"[4/5] 使用 points JSON：{len(points)} 个点",
+            flush=True,
         )
     else:
-        print("[4/4] 未提供 --points；已完成 ASR 和 prompt，暂不截帧")
-    write_bundle(output_dir / "analysis_bundle.md", transcript, manifest)
+        try:
+            from selector import LocalSelector, SelectorError, parse_json_value
+        except ImportError as exc:
+            raise SystemExit(f"无法导入本地 selector：{exc}") from exc
 
-    print(f"完成：{output_dir}")
-    print(f"transcript segments: {len(segments)}; ASR seconds: {elapsed:.2f}")
-    if manifest is None:
-        print(f"下一步：让 LLM 返回 JSON 后，重新运行并添加 --points <points.json>")
-    else:
-        frame_count = sum(len(point["frames"]) for point in manifest["points"])
-        print(f"frames: {frame_count}")
+        print(f"[4/5] 本地 visual selector：{args.selector_model}", flush=True)
+        selector_started = time.monotonic()
+        try:
+            selector = LocalSelector(args.selector_model)
+        except SelectorError as exc:
+            raise SystemExit(str(exc)) from exc
+
+        points = None
+        last_error = "未知错误"
+        generate_elapsed = 0.0
+        attempts = 0
+        prompt_text = prompt_path.read_text(encoding="utf-8")
+        for attempt in (1, 2):
+            attempts = attempt
+            request = prompt_text
+            if attempt == 2:
+                request += (
+                    "\n\nYour previous response failed validation. Correct it now. "
+                    "Return only a JSON array using the exact existing points schema. "
+                    f"Validation error: {last_error}\n"
+                    f"Previous response:\n{raw_output[:4000]}\n"
+                )
+            raw_output = ""
+            try:
+                generation_started = time.monotonic()
+                raw_output = selector.generate(request, args.selector_max_tokens)
+                generate_elapsed += time.monotonic() - generation_started
+                payload = parse_json_value(raw_output)
+                points = normalize_points(payload, duration)
+                break
+            except (SelectorError, ValueError) as exc:
+                last_error = str(exc)
+                if attempt == 1:
+                    print(f"selector 输出未通过轻量校验，进行一次重试：{last_error}", flush=True)
+                else:
+                    raise SystemExit(f"selector 两次输出都未通过校验：{last_error}") from exc
+
+        assert points is not None
+        selector_elapsed = time.monotonic() - selector_started
+        selector_meta = {
+            "model": selector.model_id,
+            "runtime": f"mlx-lm {selector.runtime}",
+            "load_elapsed_s": round(selector.load_elapsed_s, 3),
+            "generate_elapsed_s": round(generate_elapsed, 3),
+            "elapsed_s": round(selector_elapsed, 3),
+            "attempts": attempts,
+            "points_count": len(points),
+        }
+        (output_dir / "visual-points.json").write_text(
+            json.dumps(points, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        (output_dir / "selector.json").write_text(
+            json.dumps(selector_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        print(
+            f"selector points: {len(points)}; elapsed: {selector_elapsed:.2f}s",
+            flush=True,
+        )
+
+    if args.selector_only:
+        write_bundle(output_dir / "analysis_bundle.md", transcript, manifest, selector_meta)
+        print("[5/5] 已按调试模式停止：未截帧", flush=True)
+        print(f"完成：{output_dir}", flush=True)
+        print(f"transcript segments: {len(segments)}; ASR seconds: {elapsed:.2f}", flush=True)
+        print(f"visual points: {len(points)}", flush=True)
+        return 0
+
+    offsets = parse_offsets(args.offsets)
+    print(
+        f"[5/5] 定点截帧：{len(points)} 个点 × {len(offsets)} 张",
+        flush=True,
+    )
+    manifest = extract_frames(
+        ffmpeg,
+        video,
+        output_dir,
+        points,
+        offsets,
+        duration,
+    )
+    write_bundle(output_dir / "analysis_bundle.md", transcript, manifest, selector_meta)
+
+    print(f"完成：{output_dir}", flush=True)
+    print(f"transcript segments: {len(segments)}; ASR seconds: {elapsed:.2f}", flush=True)
+    frame_count = sum(len(point["frames"]) for point in manifest["points"])
+    print(f"visual points: {len(points)}; frames: {frame_count}", flush=True)
     return 0
 
 

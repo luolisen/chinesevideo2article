@@ -2,6 +2,8 @@
 .venv/
 .qwen-venv/
 .qwen-cache/
+.selector-venv/
+.selector-cache*/
 __pycache__/
 *.pyc
 
