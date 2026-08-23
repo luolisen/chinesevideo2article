@@ -1,0 +1,17 @@
+[
+  {
+    "time_s": 72.84,
+    "reason": "The API waiter analogy is introduced; the visual may contain a diagram or restaurant mapping.",
+    "confidence": 0.9
+  },
+  {
+    "time_s": 112.10,
+    "reason": "The airline search example begins and is likely paired with a UI or flow visual.",
+    "confidence": 0.85
+  },
+  {
+    "time_s": 148.92,
+    "reason": "The travel service to airline API interaction is explicitly described and likely shown as a data-flow visual.",
+    "confidence": 0.9
+  }
+]

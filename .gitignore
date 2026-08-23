@@ -1,0 +1,20 @@
+# Local environments and Python caches
+.venv/
+.qwen-venv/
+.qwen-cache/
+__pycache__/
+*.pyc
+
+# Local OS metadata
+.DS_Store
+
+# Generated runs and media/model artifacts
+runs/
+test/*.mp4
+test/*.mov
+test/*.mkv
+test/*.webm
+test/*.m4v
+test/*.wav
+test/*.mp3
+*.jpg
