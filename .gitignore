@@ -5,6 +5,7 @@
 .selector-venv/
 .selector-cache*/
 __pycache__/
+*.egg-info/
 *.pyc
 
 # Local OS metadata

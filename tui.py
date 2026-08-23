@@ -60,7 +60,7 @@ def put(stdscr: curses.window, row: int, text: str, attribute: int = 0) -> None:
 
 def prompt(stdscr: curses.window, label: str) -> str:
     stdscr.erase()
-    put(stdscr, 0, "English2Meaning")
+    put(stdscr, 0, "English2Meaning TUI")
     put(stdscr, 2, label)
     stdscr.refresh()
     curses.echo()
@@ -96,16 +96,19 @@ def read_metrics(output: Path | None) -> dict[str, int]:
         )
     except (OSError, json.JSONDecodeError):
         pass
+    if output is not None and (output / "article.md").is_file():
+        metrics["article"] = 1
     return metrics
 
 
 def stage_for_line(line: str) -> str | None:
     stages = {
-        "[1/5]": "音频",
-        "[2/5]": "Whisper ASR",
-        "[3/5]": "Transcript / prompt",
-        "[4/5]": "Visual selector",
-        "[5/5]": "Frames",
+        "[1/6]": "音频",
+        "[2/6]": "Whisper ASR",
+        "[3/6]": "Transcript / prompt",
+        "[4/6]": "Visual Selection",
+        "[5/6]": "Article",
+        "[6/6]": "Frames",
     }
     for marker, stage in stages.items():
         if marker in line:
@@ -115,8 +118,8 @@ def stage_for_line(line: str) -> str | None:
 
 def draw_main(stdscr: curses.window, state: State) -> None:
     stdscr.erase()
-    put(stdscr, 0, "English2Meaning", curses.A_BOLD)
-    put(stdscr, 1, "Local video understanding · thin TUI")
+    put(stdscr, 0, "English2Meaning TUI", curses.A_BOLD)
+    put(stdscr, 1, "Video → transcript → article + images")
     put(stdscr, 3, f"Video:  {state.video or '<按 V 输入视频路径>'}")
     put(stdscr, 4, f"Output: {state.output or '<运行时自动生成到项目 runs/>'}")
     put(stdscr, 6, f"Stage:  {state.stage}")
@@ -125,7 +128,25 @@ def draw_main(stdscr: curses.window, state: State) -> None:
     if state.elapsed_s is not None:
         put(stdscr, 8, f"Elapsed: {state.elapsed_s:.2f}s")
 
-    if state.metrics:
+    log_row = 11
+    if state.result == "成功":
+        put(stdscr, 10, "✓ Audio   ✓ ASR   ✓ Visual Selection   ✓ Frames   ✓ Article")
+        put(stdscr, 11, "Results:")
+        put(
+            stdscr,
+            12,
+            "Article generated: "
+            + ("article.md" if state.metrics.get("article") else "not generated"),
+        )
+        put(
+            stdscr,
+            13,
+            f"Frames: {state.metrics.get('frames', 0)}    "
+            f"Visual points: {state.metrics.get('points', 0)}    "
+            f"Transcript segments: {state.metrics.get('segments', 0)}",
+        )
+        log_row = 15
+    elif state.metrics:
         put(
             stdscr,
             10,
@@ -134,13 +155,13 @@ def draw_main(stdscr: curses.window, state: State) -> None:
             f"points={state.metrics.get('points', 0)}  "
             f"frames={state.metrics.get('frames', 0)}",
         )
-    put(stdscr, 12, "Recent pipeline output:")
+    put(stdscr, log_row, "Recent pipeline output:")
     height, _ = stdscr.getmaxyx()
-    visible = max(height - 17, 1)
-    for index, line in enumerate(state.log[-visible:], start=13):
+    visible = max(height - log_row - 4, 1)
+    for index, line in enumerate(state.log[-visible:], start=log_row + 1):
         put(stdscr, index, line)
-    put(stdscr, height - 3, "[R] Run  [V] Video  [D] Output  [T] Transcript  [P] Points  [F] Frames")
-    put(stdscr, height - 2, "[O] Open output  [Q] Quit")
+    put(stdscr, height - 3, "[R] Run  [V] Video  [S] Output Dir")
+    put(stdscr, height - 2, "[A] Article  [T] Transcript  [I] Images  [O] Open Output  [D] Debug  [Q] Quit")
     stdscr.refresh()
 
 
@@ -175,6 +196,41 @@ def show_output_file(stdscr: curses.window, title: str, path: Path) -> None:
     except OSError as exc:
         lines = [f"无法读取 {path}: {exc}"]
     show_lines(stdscr, f"{title} · {path}", lines or ["<空>"])
+
+
+def show_debug(stdscr: curses.window, output: Path) -> None:
+    files = (
+        "visual-points.json",
+        "selector.json",
+        "frames.json",
+        "analysis_bundle.md",
+    )
+    lines: list[str] = []
+    for filename in files:
+        path = output / filename
+        lines.extend([f"--- {filename} ---", f"{path}"])
+        try:
+            content = path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            content = [f"无法读取：{exc}"]
+        lines.extend(content or ["<空>"])
+        lines.append("")
+    show_lines(stdscr, f"Debug · {output}", lines)
+
+
+def open_images(stdscr: curses.window, state: State) -> None:
+    if state.output is None:
+        return
+    frames_dir = state.output / "frames"
+    if frames_dir.is_dir():
+        subprocess.run(["open", str(frames_dir)], check=False)
+        add_log(state, f"已请求 Finder 打开图片目录：{frames_dir}")
+        return
+    manifest = state.output / "frames.json"
+    if manifest.is_file():
+        show_output_file(stdscr, "Frames manifest", manifest)
+    else:
+        show_lines(stdscr, "Images", [f"找不到图片目录：{frames_dir}"])
 
 
 def run_pipeline(stdscr: curses.window, state: State) -> None:
@@ -289,11 +345,11 @@ def run_pipeline(stdscr: curses.window, state: State) -> None:
     draw_main(stdscr, state)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("video", nargs="?", type=Path, help="可选：启动时直接指定视频")
     parser.add_argument("--output", type=Path, help="可选：指定输出目录；省略时自动生成")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def app(stdscr: curses.window, args: argparse.Namespace) -> None:
@@ -323,7 +379,7 @@ def app(stdscr: curses.window, args: argparse.Namespace) -> None:
                     state.output = None
                 state.result = "已更新视频"
             continue
-        if key in (ord("d"), ord("D")):
+        if key in (ord("s"), ord("S")):
             value = prompt(stdscr, "输入输出目录（留空则下次自动生成）：")
             state.output = clean_path(value) if value else None
             state.result = "已更新输出目录"
@@ -331,22 +387,25 @@ def app(stdscr: curses.window, args: argparse.Namespace) -> None:
         if key in (ord("r"), ord("R")):
             run_pipeline(stdscr, state)
             continue
+        if key in (ord("a"), ord("A")) and state.output:
+            show_output_file(stdscr, "Article", state.output / "article.md")
+            continue
         if key in (ord("t"), ord("T")) and state.output:
             show_output_file(stdscr, "Transcript", state.output / "transcript.txt")
             continue
-        if key in (ord("p"), ord("P")) and state.output:
-            show_output_file(stdscr, "Visual points", state.output / "visual-points.json")
+        if key in (ord("i"), ord("I")) and state.output:
+            open_images(stdscr, state)
             continue
-        if key in (ord("f"), ord("F")) and state.output:
-            show_output_file(stdscr, "Frames manifest", state.output / "frames.json")
+        if key in (ord("d"), ord("D")) and state.output:
+            show_debug(stdscr, state.output)
             continue
         if key in (ord("o"), ord("O")) and state.output and state.output.exists():
             subprocess.run(["open", str(state.output)], check=False)
             add_log(state, f"已请求 Finder 打开：{state.output}")
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     try:
         curses.wrapper(app, args)
     except KeyboardInterrupt:
