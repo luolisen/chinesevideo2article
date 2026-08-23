@@ -5,7 +5,7 @@
 ```text
 Video -> ffmpeg 音频 -> MLX Whisper 带时间戳 transcript
       -> LLM visual-points JSON -> ffmpeg 定点截图
-      -> transcript + frames
+      -> faithful reading article.md + transcript + frames
 ```
 
 最终运行时只保留一个 ASR：`mlx-community/whisper-large-v3-turbo`。
@@ -25,13 +25,35 @@ Video -> ffmpeg 音频 -> MLX Whisper 带时间戳 transcript
 brew install ffmpeg
 uv venv --python 3.12 /Users/alan/English2Meaning/.venv
 uv pip install --python /Users/alan/English2Meaning/.venv/bin/python -r /Users/alan/English2Meaning/requirements.txt
+uv pip install --python /Users/alan/English2Meaning/.venv/bin/python --no-deps -e /Users/alan/English2Meaning
 ```
 
 首次运行会从 Hugging Face 下载 `mlx-community/whisper-large-v3-turbo`，权重约 1.61 GB；之后复用本机 Hugging Face 缓存。
 
+## CLI Entry
+
+安装 editable package 后，先把虚拟环境加入当前终端的 `PATH`：
+
+```bash
+export PATH="/Users/alan/English2Meaning/.venv/bin:$PATH"
+e2m
+```
+
+`e2m` 会直接进入交互式 English2Meaning TUI；不带参数时在 TUI 内输入视频路径，也可以启动时传入视频：
+
+```bash
+e2m /path/to/input-video.mp4
+```
+
+原来的独立脚本方式仍然可用：
+
+```bash
+/Users/alan/English2Meaning/.venv/bin/python /Users/alan/English2Meaning/tui.py
+```
+
 ## 自动运行
 
-默认命令完成完整最小链路：音频提取、Whisper、local visual selector、校验、定点截帧和 bundle：
+默认命令完成完整最小链路：音频提取、Whisper、local visual selector、校验、article.md、定点截帧和 bundle：
 
 ```bash
 /Users/alan/English2Meaning/.venv/bin/python \
@@ -98,6 +120,20 @@ selector 会把通过校验的结果写成 `visual-points.json`，然后默认�
 
 `--force` 在已有相同视频、模型和语言的 `transcript.json` 时会复用音频和 ASR 结果。`--no-selector` 等同于只生成旧式 prompt；默认不需要人工复制 prompt 或 JSON。
 
+## Faithful Reading Article
+
+完整运行会使用已经部署的 `mlx-community/Qwen3-4B-Instruct-2507-4bit`，通过现有 `mlx-lm` runtime 从 transcript 生成 `article.md`。它是 faithful reading article，不是 summary、翻译或知识笔记：优先保留原信息、词汇、例子、类比和解释顺序，只整理口语结构、去掉 filler，并修复明显的 ASR 断句；`source fidelity > writing quality`。
+
+也可以单独对已有 transcript 生成文章，不重新运行 Whisper：
+
+```bash
+/Users/alan/English2Meaning/.venv/bin/python \
+  /Users/alan/English2Meaning/article_generator.py \
+  /Users/alan/English2Meaning/runs/my-video/transcript.json \
+  --output /Users/alan/English2Meaning/runs/my-video/article.md \
+  --force
+```
+
 ## TUI 日常入口
 
 TUI 使用 Python 3.12 自带的 `curses`，当前 macOS Terminal 实测可启动，不增加 TUI framework 依赖：
@@ -115,21 +151,31 @@ TUI 使用 Python 3.12 自带的 `curses`，当前 macOS Terminal 实测可启�
   --output /Users/alan/English2Meaning/runs/my-video
 ```
 
-省略 `--output` 时，TUI 自动在项目下的 `runs/` 创建带时间戳目录。按键范围保持很窄：`R` 运行、`V` 修改视频、`D` 修改输出目录、`T` 查看 transcript、`P` 查看 points、`F` 查看 frames manifest、`O` 用 Finder 打开输出、`Q` 退出；运行中按 `Q` 会请求停止子进程。
+省略 `--output` 时，TUI 自动在项目下的 `runs/` 创建带时间戳目录。日常操作为：`R` 运行、`V` 修改视频、`S` 修改输出目录、`A` 查看 article、`T` 查看 transcript、`I` 用 Finder 打开图片目录、`O` 打开整个输出目录、`D` 查看 debug 文件、`Q` 退出；运行中按 `Q` 会请求停止子进程。普通视图不显示内部 JSON。
 
 默认偏移是 `-2,0,2` 秒；可用 `--offsets -5,0,5` 调整。脚本会拒绝超出视频范围的时间点，不会自动添加更多候选。
 
 ## 输出
 
+### User Outputs
+
+日常使用只需要以下三个产物：
+
+- `article.md`：忠实整理后的英文阅读文章，不是总结或翻译
+- `transcript.txt`：带时间段的英文 transcript
+- `frames/`：visual points 附近的 JPG 截图
+
+### Internal Outputs
+
+以下文件用于缓存、调试和交给多模态模型，不是日常阅读入口：
+
 - `audio-16khz-mono.wav`：ffmpeg 抽出的 ASR 输入
 - `transcript.json`：`segments[].start/end/text` 与 `segments[].words[].start/end`
-- `transcript.txt`：便于阅读的带时间段文本
-- `visual_selection_prompt.md`：selector contract；时间戳使用数值秒
 - `visual-points.json`：local selector 返回并通过校验的 points
 - `selector.json`：实际模型、runtime、耗时和点数
-- `frames/`：定点 JPG 截图
 - `frames.json`：每个点、偏移、实际截取时间和文件路径
-- `analysis_bundle.md`：交给多模态模型时的文件清单
+- `visual_selection_prompt.md`：selector contract；时间戳使用数值秒
+- `analysis_bundle.md`：当前输出文件清单和截图索引
 
 ## A/B 实测记录
 
@@ -149,6 +195,20 @@ Qwen 初次使用 `max_new_tokens=512` 时出现中后段截断；按官方长�
 `runs/phase2-api/` 是接入 local selector 后的自动样例：同一 204.594 秒 API 视频得到 44 个 transcript segments、5 个 points 和 15 张截图；points 均通过既有 `time_s/reason/confidence` 校验。
 
 本地 selector 的当前 warm-run 记录：模型加载约 1.6–2.8 秒，生成约 14.0–20.4 秒，单次 selector 约 18.3–25.9 秒；完整 warm pipeline 的 `/usr/bin/time -l` 最大常驻内存约 2.86–3.49 GB，第一次下载样本的峰值为 4.19 GB。第一次下载不计入上述日常推理时间。
+
+## Article 三视频验证
+
+使用已有的三条本地测试视频，并通过 `--force` 复用已验证的 Whisper transcript；selector 和 article 均实际重新运行。以下是最终输出中的可读结果：
+
+| 视频 | transcript | visual points / frames | article | 检查结果 |
+|---|---:|---:|---:|---|
+| `job-interview.mp4` | 91 segments | 0 / 0 | 2,694 chars，8 段 | 保留完整问答、人物、学历、工作经历、薪资和福利；没有新增事实 |
+| `oidc-flow.mp4` | 84 segments | 6 / 18 | 2,489 chars，5 段 | 保留 Okta、OIDC、Postman、MFA、token、session cookie 和签名信息；没有发现文章额外编造 |
+| `api-in-3-minutes.mp4` | 44 segments | 5 / 15 | 3,603 chars，8 段 | 保留 waiter analogy、航空订票 API 请求/响应流程和 MuleSoft；没有发现额外编造 |
+
+三条文章都没有出现总结式改写或明显词汇升级。已知限制是 article generator 忠实继承 transcript 的 ASR 错误，例如 OIDC 视频中的 `GWT analyzer`、API 视频中的 `software options`；它不会擅自用外部知识改正这些词。
+
+在本机的三次集成运行中，Whisper 均由已有缓存复用；selector + article + 截帧总耗时约 31.65–35.33 秒，selector 约 13.33–15.05 秒，article 约 14.99–19.16 秒，最大常驻内存约 2.86 GB。完整首次下载模型的峰值不计入日常运行时间。
 
 ## Selector 小规模 A/B
 
