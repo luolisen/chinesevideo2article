@@ -98,6 +98,25 @@ selector 会把通过校验的结果写成 `visual-points.json`，然后默认�
 
 `--force` 在已有相同视频、模型和语言的 `transcript.json` 时会复用音频和 ASR 结果。`--no-selector` 等同于只生成旧式 prompt；默认不需要人工复制 prompt 或 JSON。
 
+## TUI 日常入口
+
+TUI 使用 Python 3.12 自带的 `curses`，当前 macOS Terminal 实测可启动，不增加 TUI framework 依赖：
+
+```bash
+/Users/alan/English2Meaning/.venv/bin/python \
+  /Users/alan/English2Meaning/tui.py /path/to/input-video.mp4
+```
+
+也可以在启动时指定输出目录：
+
+```bash
+/Users/alan/English2Meaning/.venv/bin/python \
+  /Users/alan/English2Meaning/tui.py /path/to/input-video.mp4 \
+  --output /Users/alan/English2Meaning/runs/my-video
+```
+
+省略 `--output` 时，TUI 自动在项目下的 `runs/` 创建带时间戳目录。按键范围保持很窄：`R` 运行、`V` 修改视频、`D` 修改输出目录、`T` 查看 transcript、`P` 查看 points、`F` 查看 frames manifest、`O` 用 Finder 打开输出、`Q` 退出；运行中按 `Q` 会请求停止子进程。
+
 默认偏移是 `-2,0,2` 秒；可用 `--offsets -5,0,5` 调整。脚本会拒绝超出视频范围的时间点，不会自动添加更多候选。
 
 ## 输出
