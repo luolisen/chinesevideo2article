@@ -25,6 +25,7 @@ DEFAULT_MODEL = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_SELECTOR_MODEL = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
 MAX_VISUAL_POINTS = 8
 DEFAULT_SELECTOR_MAX_TOKENS = 512
+DEFAULT_ARTICLE_MAX_TOKENS = 1536
 
 
 def run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -311,6 +312,7 @@ def write_bundle(
     transcript: dict[str, Any],
     manifest: dict[str, Any] | None,
     selector: dict[str, Any] | None = None,
+    article: Path | None = None,
 ) -> None:
     lines = [
         "# English2Meaning analysis bundle",
@@ -326,6 +328,8 @@ def write_bundle(
         "- `transcript.json`: segment and word timestamps",
         "- `visual_selection_prompt.md`: the visual-point selection contract",
     ]
+    if article is not None:
+        lines.append("- `article.md`: faithful English reading article")
     if selector is not None:
         lines.extend(
             [
@@ -385,6 +389,12 @@ def parse_args() -> argparse.Namespace:
         help=f"selector 最大生成 token 数（默认：{DEFAULT_SELECTOR_MAX_TOKENS}）",
     )
     parser.add_argument(
+        "--article-max-tokens",
+        type=int,
+        default=DEFAULT_ARTICLE_MAX_TOKENS,
+        help=f"article 最大生成 token 数（默认：{DEFAULT_ARTICLE_MAX_TOKENS}）",
+    )
+    parser.add_argument(
         "--no-selector",
         action="store_true",
         help="只完成音频、ASR 和 prompt，不运行本地 selector 或截帧",
@@ -433,6 +443,8 @@ def main() -> int:
         raise SystemExit("--no-selector 不与 --points 一起使用")
     if args.selector_max_tokens < 1:
         raise SystemExit("--selector-max-tokens 必须是正整数")
+    if args.article_max_tokens < 1:
+        raise SystemExit("--article-max-tokens 必须是正整数")
     if args.selector_only or args.frames_only:
         if not args.force:
             raise SystemExit("--selector-only 和 --frames-only 都要求 --force，以明确复用已有输出")
@@ -471,7 +483,7 @@ def main() -> int:
         ):
             transcript = candidate
             duration = float(candidate["duration_s"])
-            print("[1/5] 复用输出目录中已有的音频和 transcript", flush=True)
+            print("[1/6] 复用输出目录中已有的音频和 transcript", flush=True)
 
     if (args.selector_only or args.frames_only) and transcript is None:
         raise SystemExit(
@@ -479,7 +491,7 @@ def main() -> int:
         )
 
     if transcript is None:
-        print(f"[1/5] 提取音频：{audio}", flush=True)
+        print(f"[1/6] 提取音频：{audio}", flush=True)
         extract_audio(ffmpeg, video, audio)
 
         try:
@@ -490,7 +502,7 @@ def main() -> int:
                 "uv pip install --python /Users/alan/English2Meaning/.venv/bin/python mlx-whisper"
             ) from exc
 
-        print(f"[2/5] 本地 ASR：{args.model}", flush=True)
+        print(f"[2/6] 本地 ASR：{args.model}", flush=True)
         started = time.monotonic()
         result = mlx_whisper.transcribe(
             str(audio),
@@ -518,14 +530,16 @@ def main() -> int:
         segments = transcript["segments"]
         elapsed = float(transcript.get("asr_elapsed_s", 0.0))
 
-    print(f"[3/5] 写入视觉选择 prompt：{prompt_path}", flush=True)
+    print(f"[3/6] 写入视觉选择 prompt：{prompt_path}", flush=True)
     write_selection_prompt(prompt_path, video, duration, segments)
 
     selector_meta: dict[str, Any] | None = None
     manifest = None
+    article_file: Path | None = None
+    selector_runtime = None
     if args.asr_only or args.no_selector:
         write_bundle(output_dir / "analysis_bundle.md", transcript, manifest)
-        print("[4/5] 已按调试模式停止：未运行 selector，也未截帧", flush=True)
+        print("[4/6] 已按调试模式停止：未运行 selector、article，也未截帧", flush=True)
         print(f"完成：{output_dir}", flush=True)
         print(f"transcript segments: {len(segments)}; ASR seconds: {elapsed:.2f}", flush=True)
         return 0
@@ -533,7 +547,7 @@ def main() -> int:
     if args.points is not None:
         points = load_points(args.points.expanduser().resolve(), duration)
         print(
-            f"[4/5] 使用 points JSON：{len(points)} 个点",
+            f"[4/6] 使用 points JSON：{len(points)} 个点",
             flush=True,
         )
     else:
@@ -542,12 +556,13 @@ def main() -> int:
         except ImportError as exc:
             raise SystemExit(f"无法导入本地 selector：{exc}") from exc
 
-        print(f"[4/5] 本地 visual selector：{args.selector_model}", flush=True)
+        print(f"[4/6] 本地 visual selector：{args.selector_model}", flush=True)
         selector_started = time.monotonic()
         try:
             selector = LocalSelector(args.selector_model)
         except SelectorError as exc:
             raise SystemExit(str(exc)) from exc
+        selector_runtime = selector.runtime_session
 
         points = None
         last_error = "未知错误"
@@ -602,16 +617,42 @@ def main() -> int:
         )
 
     if args.selector_only:
-        write_bundle(output_dir / "analysis_bundle.md", transcript, manifest, selector_meta)
-        print("[5/5] 已按调试模式停止：未截帧", flush=True)
+        article_file = (output_dir / "article.md") if (output_dir / "article.md").is_file() else None
+        write_bundle(output_dir / "analysis_bundle.md", transcript, manifest, selector_meta, article_file)
+        print("[5/6] 已按调试模式停止：未生成 article，也未截帧", flush=True)
         print(f"完成：{output_dir}", flush=True)
         print(f"transcript segments: {len(segments)}; ASR seconds: {elapsed:.2f}", flush=True)
         print(f"visual points: {len(points)}", flush=True)
         return 0
 
+    if not args.frames_only:
+        try:
+            from article_generator import ArticleGenerator, SelectorError
+        except ImportError as exc:
+            raise SystemExit(f"无法导入 article generator：{exc}") from exc
+
+        article_path = output_dir / "article.md"
+        print(f"[5/6] 生成 faithful reading article：{article_path}", flush=True)
+        article_started = time.monotonic()
+        try:
+            article_generator = ArticleGenerator(args.selector_model, runtime=selector_runtime)
+            article_text = article_generator.write_article(
+                transcript_text_path,
+                article_path,
+                max_tokens=args.article_max_tokens,
+                overwrite=args.force,
+            )
+        except (SelectorError, ValueError) as exc:
+            raise SystemExit(f"article 生成失败：{exc}") from exc
+        article_file = article_path
+        print(
+            f"article chars: {len(article_text)}; elapsed: {time.monotonic() - article_started:.2f}s",
+            flush=True,
+        )
+
     offsets = parse_offsets(args.offsets)
     print(
-        f"[5/5] 定点截帧：{len(points)} 个点 × {len(offsets)} 张",
+        f"[6/6] 定点截帧：{len(points)} 个点 × {len(offsets)} 张",
         flush=True,
     )
     manifest = extract_frames(
@@ -622,7 +663,7 @@ def main() -> int:
         offsets,
         duration,
     )
-    write_bundle(output_dir / "analysis_bundle.md", transcript, manifest, selector_meta)
+    write_bundle(output_dir / "analysis_bundle.md", transcript, manifest, selector_meta, article_file)
 
     print(f"完成：{output_dir}", flush=True)
     print(f"transcript segments: {len(segments)}; ASR seconds: {elapsed:.2f}", flush=True)

@@ -42,8 +42,8 @@ def parse_json_value(text: str) -> Any:
     raise SelectorError("本地 selector 没有返回可解析的 JSON 数组或对象")
 
 
-class LocalSelector:
-    """Load one MLX-LM model and generate narrow visual-point responses."""
+class MLXLMRuntime:
+    """Load one MLX-LM model and expose plain chat generation."""
 
     def __init__(self, model_id: str) -> None:
         try:
@@ -68,23 +68,9 @@ class LocalSelector:
         except importlib.metadata.PackageNotFoundError:
             self.runtime = "unknown"
 
-    def generate(self, prompt: str, max_tokens: int = DEFAULT_MAX_TOKENS) -> str:
+    def generate_messages(self, messages: list[dict[str, str]], max_tokens: int) -> str:
         if max_tokens < 1:
             raise SelectorError("selector max tokens 必须是正整数")
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You are a narrow visual-point selector. Read the entire transcript "
-                    "before deciding and find all justified moments where spoken transcript "
-                    "alone cannot recover important visual information. Do not stop after "
-                    "the first point. Usually return 0 to 6 points. Do not summarize, "
-                    "translate, teach, or answer the video. Return only one JSON array "
-                    "using the requested schema, with no markdown and no extra text."
-                ),
-            },
-            {"role": "user", "content": prompt},
-        ]
         try:
             formatted_prompt = self._tokenizer.apply_chat_template(
                 messages,
@@ -107,3 +93,36 @@ class LocalSelector:
         except Exception as exc:
             raise SelectorError(f"本地 selector 推理失败：{exc}") from exc
         return result if isinstance(result, str) else str(result)
+
+
+class LocalSelector:
+    """Use one MLX-LM runtime for the narrow visual-point task."""
+
+    SYSTEM_PROMPT = (
+        "You are a narrow visual-point selector. Read the entire transcript "
+        "before deciding and find all justified moments where spoken transcript "
+        "alone cannot recover important visual information. Do not stop after "
+        "the first point. Usually return 0 to 6 points. Do not summarize, "
+        "translate, teach, or answer the video. Return only one JSON array "
+        "using the requested schema, with no markdown and no extra text."
+    )
+
+    def __init__(self, model_id: str, runtime: MLXLMRuntime | None = None) -> None:
+        self.runtime_session = runtime or MLXLMRuntime(model_id)
+        if self.runtime_session.model_id != model_id:
+            raise SelectorError(
+                f"复用的 MLX-LM runtime 模型不匹配："
+                f"{self.runtime_session.model_id} != {model_id}"
+            )
+        self.model_id = self.runtime_session.model_id
+        self.runtime = self.runtime_session.runtime
+        self.load_elapsed_s = self.runtime_session.load_elapsed_s if runtime is None else 0.0
+
+    def generate(self, prompt: str, max_tokens: int = DEFAULT_MAX_TOKENS) -> str:
+        return self.runtime_session.generate_messages(
+            [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens,
+        )
