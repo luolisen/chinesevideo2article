@@ -148,6 +148,15 @@ Qwen 初次使用 `max_new_tokens=512` 时出现中后段截断；按官方长�
 
 `runs/phase2-api/` 是接入 local selector 后的自动样例：同一 204.594 秒 API 视频得到 44 个 transcript segments、5 个 points 和 15 张截图；points 均通过既有 `time_s/reason/confidence` 校验。
 
-本地 selector 的当前 warm-run 记录：模型加载约 1.3–2.8 秒，生成约 10–12 秒；`/usr/bin/time -l` 记录的最大常驻内存约 2.86 GB，峰值 footprint 约 3.79 GB。第一次下载不计入上述推理时间。
+本地 selector 的当前 warm-run 记录：模型加载约 1.6–2.8 秒，生成约 14.0–20.4 秒，单次 selector 约 18.3–25.9 秒；完整 warm pipeline 的 `/usr/bin/time -l` 最大常驻内存约 2.86–3.49 GB，第一次下载样本的峰值为 4.19 GB。第一次下载不计入上述日常推理时间。
+
+## Selector 小规模 A/B
+
+| 模型 | 实际权重文件 | 观察 | 决策 |
+|---|---:|---|---|
+| `mlx-community/Qwen3-1.7B-4bit` | 968,080,210 bytes | 有截断、重复点和视觉召回不稳定 | 淘汰 |
+| `mlx-community/Qwen2.5-1.5B-Instruct-4bit` | 868,628,559 bytes | 出现 fenced/非法 JSON 和普通叙述误选 | 淘汰 |
+| `mlx-community/Qwen2.5-3B-Instruct-4bit` | 1,736,293,090 bytes | 有一次返回 `start_s/end_s`，偏离既有 `time_s` 契约 | 淘汰 |
+| `mlx-community/Qwen3-4B-Instruct-2507-4bit` | 2,263,022,417 bytes | 当前 prompt 下返回合法既有契约；API 样本 5 点、OIDC 样本 6 点、普通 interview 0 点 | 保留 |
 
 本地测试视频、音频、模型缓存和 `runs/` 生成物只用于验证，baseline 提交中不包含这些文件；它们仍保留在本机的 `/Users/alan/English2Meaning` 目录。
