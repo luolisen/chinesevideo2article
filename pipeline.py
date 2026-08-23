@@ -678,21 +678,23 @@ def main() -> int:
         f"[6/6] 定点截帧：{len(points)} 个点 × {len(offsets)} 张",
         flush=True,
     )
-    manifest = extract_frames(
-        ffmpeg,
-        video,
-        output_dir,
-        points,
-        offsets,
-        duration,
-    )
-    if article_file is not None:
-        try:
-            obsidian_path = mirror_article(article_file, video)
-        except (OSError, shutil.Error) as exc:
-            print(f"[Obsidian] failed: {exc}", flush=True)
-        else:
-            print(f"[Obsidian] success: {obsidian_path}", flush=True)
+    try:
+        manifest = extract_frames(
+            ffmpeg,
+            video,
+            output_dir,
+            points,
+            offsets,
+            duration,
+        )
+    finally:
+        if article_file is not None:
+            try:
+                obsidian_path = mirror_article(article_file, video)
+            except (OSError, shutil.Error) as exc:
+                print(f"[Obsidian] failed: {exc}", flush=True)
+            else:
+                print(f"[Obsidian] success: {obsidian_path}", flush=True)
     write_bundle(output_dir / "analysis_bundle.md", transcript, manifest, selector_meta, article_file)
 
     print(f"完成：{output_dir}", flush=True)
