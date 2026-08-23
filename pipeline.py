@@ -26,6 +26,7 @@ DEFAULT_SELECTOR_MODEL = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
 MAX_VISUAL_POINTS = 8
 DEFAULT_SELECTOR_MAX_TOKENS = 512
 DEFAULT_ARTICLE_MAX_TOKENS = 1536
+OBSIDIAN_MIRROR_DIR = Path("/Users/alan/Obsidian/E2M")
 
 
 def run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -305,6 +306,28 @@ def extract_frames(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     return manifest
+
+
+def mirror_article(
+    article: Path,
+    video: Path,
+    target_dir: Path = OBSIDIAN_MIRROR_DIR,
+) -> Path:
+    """Copy article.md to the fixed E2M Obsidian folder without overwriting."""
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    stem = video.stem
+    suffix = 1
+    while True:
+        filename = f"{stem}.md" if suffix == 1 else f"{stem} ({suffix}).md"
+        target = target_dir / filename
+        try:
+            with article.open("rb") as source, target.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+        except FileExistsError:
+            suffix += 1
+            continue
+        return target
 
 
 def write_bundle(
@@ -663,6 +686,13 @@ def main() -> int:
         offsets,
         duration,
     )
+    if article_file is not None:
+        try:
+            obsidian_path = mirror_article(article_file, video)
+        except (OSError, shutil.Error) as exc:
+            print(f"[Obsidian] failed: {exc}", flush=True)
+        else:
+            print(f"[Obsidian] success: {obsidian_path}", flush=True)
     write_bundle(output_dir / "analysis_bundle.md", transcript, manifest, selector_meta, article_file)
 
     print(f"完成：{output_dir}", flush=True)

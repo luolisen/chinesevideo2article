@@ -6,6 +6,7 @@
 Video -> ffmpeg 音频 -> MLX Whisper 带时间戳 transcript
       -> LLM visual-points JSON -> ffmpeg 定点截图
       -> faithful reading article.md + transcript + frames
+      -> copy article.md to /Users/alan/Obsidian/E2M
 ```
 
 最终运行时只保留一个 ASR：`mlx-community/whisper-large-v3-turbo`。
@@ -39,7 +40,7 @@ export PATH="/Users/alan/English2Meaning/.venv/bin:$PATH"
 e2m
 ```
 
-`e2m` 会直接进入交互式 English2Meaning TUI；不带参数时在 TUI 内输入视频路径，也可以启动时传入视频：
+`e2m` 会直接进入交互式 English2Meaning Home 页面，不会在启动时要求输入文本路径。按 `Enter` 或 `O` 调用 macOS 原生文件选择器，也可以启动时传入视频：
 
 ```bash
 e2m /path/to/input-video.mp4
@@ -134,26 +135,34 @@ selector 会把通过校验的结果写成 `visual-points.json`，然后默认�
   --force
 ```
 
-## TUI 日常入口
+## TUI v2 日常入口
 
-TUI 使用 Python 3.12 自带的 `curses`，当前 macOS Terminal 实测可启动，不增加 TUI framework 依赖：
+TUI 使用 Python 3.12 自带的 `curses`，不增加 TUI framework 依赖。普通用户不需要配置 output directory；仍可通过 CLI 的 `--output` 指定输出目录。
 
-```bash
-/Users/alan/English2Meaning/.venv/bin/python \
-  /Users/alan/English2Meaning/tui.py /path/to/input-video.mp4
-```
+Home 页面：
 
-也可以在启动时指定输出目录：
+- `[Enter]` 或 `[O]`：通过 `osascript` 打开 macOS 原生文件选择器
+- `[Q]`：退出
 
-```bash
-/Users/alan/English2Meaning/.venv/bin/python \
-  /Users/alan/English2Meaning/tui.py /path/to/input-video.mp4 \
-  --output /Users/alan/English2Meaning/runs/my-video
-```
+选择视频后：
 
-省略 `--output` 时，TUI 自动在项目下的 `runs/` 创建带时间戳目录。日常操作为：`R` 运行、`V` 修改视频、`S` 修改输出目录、`A` 查看 article、`T` 查看 transcript、`I` 用 Finder 打开图片目录、`O` 打开整个输出目录、`D` 查看 debug 文件、`Q` 退出；运行中按 `Q` 会请求停止子进程。普通视图不显示内部 JSON。
+- `[Enter]`：确认并运行 pipeline
+- `[C]`：重新选择视频
+- `[Q]`：返回 Home
 
-默认偏移是 `-2,0,2` 秒；可用 `--offsets -5,0,5` 调整。脚本会拒绝超出视频范围的时间点，不会自动添加更多候选。
+完成后：
+
+- `[A]`：查看 `article.md`
+- `[T]`：查看 `transcript.txt`
+- `[I]`：用 Finder 打开 `frames/`
+- `[O]`：用 Finder 打开 run output
+- `[N]`：选择并处理下一个视频
+- `[D]`：查看内部 debug 文件和原始日志
+- `[Q]`：退出
+
+运行过程中主界面只显示 Audio、Whisper ASR、Transcript / prompt、Visual Selection、Article、Frames 和 Obsidian 的 `✓/●/○` 状态；pipeline 原始 stdout 只保留在 Details 中。`Q` 会请求停止当前 subprocess。
+
+文件选择器不限制扩展名；实际能否处理由 `ffprobe` 和 `ffmpeg` 对 container/codecs 的读取能力决定。
 
 ## 输出
 
@@ -164,6 +173,8 @@ TUI 使用 Python 3.12 自带的 `curses`，当前 macOS Terminal 实测可启�
 - `article.md`：忠实整理后的英文阅读文章，不是总结或翻译
 - `transcript.txt`：带时间段的英文 transcript
 - `frames/`：visual points 附近的 JPG 截图
+
+完成完整 pipeline 后，`article.md` 还会被复制到固定目录 `/Users/alan/Obsidian/E2M`。run output 中的原始 `article.md` 始终保留。
 
 ### Internal Outputs
 
@@ -176,6 +187,32 @@ TUI 使用 Python 3.12 自带的 `curses`，当前 macOS Terminal 实测可启�
 - `frames.json`：每个点、偏移、实际截取时间和文件路径
 - `visual_selection_prompt.md`：selector contract；时间戳使用数值秒
 - `analysis_bundle.md`：当前输出文件清单和截图索引
+
+## Obsidian mirror
+
+镜像只做文件复制，不重新调用 LLM，也不修改 article 内容。目标文件名取输入视频的 stem：
+
+```text
+How OAuth Works.mkv
+→ /Users/alan/Obsidian/E2M/How OAuth Works.md
+```
+
+如果目标已存在，会依次使用 ` (2)`, ` (3)` 等后缀，绝不静默覆盖。Obsidian 是 secondary output：复制失败时会显示精确错误，但 article、transcript、frames 等核心 pipeline 仍可成功完成。
+
+## MKV 实测
+
+E2M 不按扩展名限制输入；输入兼容性取决于当前 `ffmpeg` 是否能够读取对应 container/codecs。MKV 已使用当前环境中用户 Downloads 的实际文件完成测试：
+
+`/Users/alan/Downloads/What is liquidity？.mkv`
+
+`ffprobe` 实际返回：
+
+- container：`matroska,webm`
+- duration：`95.061s`
+- video：H.264 High，1920×1080
+- audio：Opus，48 kHz，2 channels
+
+pipeline 成功完成 ffmpeg 音频抽取、Whisper、visual selector、article 和截帧；抽出的 ASR 音频为 PCM s16le、16 kHz、单声道。该样本 selector 返回 0 visual points，因此 frames 数量为 0，这是合法结果。第二次完整运行生成了 `What is liquidity？ (2).md`，验证了同名冲突处理。
 
 ## A/B 实测记录
 
