@@ -3,14 +3,14 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "english2meaning"
+name = "chinesevideo2article"
 version = "0.1.0"
-description = "A small local English video understanding pipeline"
+description = "A local Bilibili Chinese video to faithful article pipeline"
 requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
-e2m = "tui:main"
+cv2a = "tui:main"
 
 [tool.setuptools]
-py-modules = ["pipeline", "selector", "article_generator", "tui"]
+py-modules = ["acquisition", "article_generator", "batch", "mlx_runtime", "pipeline", "transcript", "tui"]

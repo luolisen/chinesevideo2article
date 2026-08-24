@@ -1,9 +1,5 @@
 # Local environments and Python caches
 .venv/
-.qwen-venv/
-.qwen-cache/
-.selector-venv/
-.selector-cache*/
 __pycache__/
 *.egg-info/
 *.pyc
@@ -13,11 +9,8 @@ __pycache__/
 
 # Generated runs and media/model artifacts
 runs/
-test/*.mp4
-test/*.mov
-test/*.mkv
-test/*.webm
-test/*.m4v
-test/*.wav
-test/*.mp3
-*.jpg
+*.wav
+*.mp3
+*.m4a
+*.webm
+*.part

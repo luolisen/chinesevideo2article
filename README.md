@@ -1,259 +1,245 @@
-# English2Meaning
+# ChineseVideo2Article（CV2A）
 
-一个控制复杂度的本地最小链路：
+ChineseVideo2Article 是一个运行在 macOS / Apple Silicon 上的本地中文视频整理工具。它把中文 Bilibili 视频转换成高保真、结构清晰、适合阅读的中文文章。
+
+CV2A 不是 Video Summarizer。
 
 ```text
-Video -> ffmpeg 音频 -> MLX Whisper 带时间戳 transcript
-      -> LLM visual-points JSON -> ffmpeg 定点截图
-      -> faithful reading article.md + transcript + frames
-      -> copy article.md to /Users/alan/Obsidian/E2M
+不是总结视频
+而是整理视频
 ```
 
-最终运行时只保留一个 ASR：`mlx-community/whisper-large-v3-turbo`。
-没有加入 VAD、speaker diarization、OCR、scene detection、frame dedup 或独立视觉模型。
+文章整理的优先级是：
 
-## 当前实测环境
+```text
+源信息保真 > 阅读结构 > 语言流畅度 > 简短
+```
 
-- macOS 26.6.2 / Apple Silicon arm64 / 16 GB RAM
-- Python 3.12.14（`uv` 创建）
-- Homebrew `ffmpeg 9.0.1`
-- `mlx-whisper 0.4.3` / `mlx-lm 0.31.3` / `mlx 0.32.1`
-- PyTorch MPS 可用；最终运行脚本不依赖 PyTorch API
+它会尽量保留原始观点、论证过程、例子、类比、定义、人名、产品名、技术名词、数字、限定条件、反例、保留意见、前因后果和信息展开顺序。模型只编辑 transcript，不负责补充外部知识、联网纠错、fact-check 或重新创作结论。
+
+## 主链
+
+```text
+Bilibili URL
+    ↓
+yt-dlp --format ba（audio-only）
+    ↓
+ffmpeg
+    ↓
+16 kHz mono WAV
+    ↓
+mlx-community/whisper-large-v3-turbo
+language=zh, word_timestamps=True
+    ↓
+timestamped transcript.json / transcript.txt
+    ↓
+Whisper segments 的 token-aware chunks
+    ↓
+每个 chunk 独立进行 faithful restructuring
+    ↓
+确定性按原顺序 assembly
+    ↓
+article.md
+    ↓
+$HOME/Obsidian/CV2A mirror
+```
+
+文章生成不会把全部 chunk 再交给 LLM 做一次 global synthesis。chunk 以 Whisper segment 为最小单位，使用当前加载模型的 tokenizer 计算 chat prompt token 数；不会按“一个汉字约 N tokens”估算，也不会从中文句子中间硬切。模型上下文长度优先从当前 tokenizer/model metadata 读取，也可以用显式参数覆盖。
 
 ## 安装
 
+项目需要 Python 3.12、`uv`、`ffmpeg`、`ffprobe` 和可执行的 `yt-dlp`。Apple Silicon 上可以这样安装：
+
 ```bash
 brew install ffmpeg
-uv venv --python 3.12 /Users/alan/English2Meaning/.venv
-uv pip install --python /Users/alan/English2Meaning/.venv/bin/python -r /Users/alan/English2Meaning/requirements.txt
-uv pip install --python /Users/alan/English2Meaning/.venv/bin/python --no-deps -e /Users/alan/English2Meaning
+printf '%s\n' "$HOME"
+uv venv --python 3.12 "$HOME/ChineseVideo2Article/.venv"
+uv pip install \
+  --python "$HOME/ChineseVideo2Article/.venv/bin/python" \
+  -r "$HOME/ChineseVideo2Article/requirements.txt"
+uv pip install \
+  --python "$HOME/ChineseVideo2Article/.venv/bin/python" \
+  --no-deps -e "$HOME/ChineseVideo2Article"
+export PATH="$HOME/ChineseVideo2Article/.venv/bin:$PATH"
 ```
 
-首次运行会从 Hugging Face 下载 `mlx-community/whisper-large-v3-turbo`，权重约 1.61 GB；之后复用本机 Hugging Face 缓存。
+首次使用会从 Hugging Face 下载本地 Whisper 和 Qwen 文章模型权重；之后使用本机缓存。默认模型是：
 
-## CLI Entry
+- ASR：`mlx-community/whisper-large-v3-turbo`
+- 文章：`mlx-community/Qwen3-4B-Instruct-2507-4bit`
+- ASR language：固定为 `zh`
+- 文章运行时：`mlx-lm==0.31.3`
+- `yt-dlp`：本项目验证版本 `2026.08.19`
 
-安装 editable package 后，先把虚拟环境加入当前终端的 `PATH`：
+如果 `yt-dlp`、`ffmpeg`、`ffprobe` 或 Python MLX 依赖缺失，批处理会在开始前明确失败。单个任务的 yt-dlp 失败会保留真实 stdout/stderr 到该 task 的 run 中；CV2A 不会静默 fallback 到完整视频下载，也不会绕过登录、风控或付费限制。
+
+## CLI
+
+检查实际参数：
 
 ```bash
-export PATH="/Users/alan/English2Meaning/.venv/bin:$PATH"
-e2m
+cv2a --help
 ```
 
-`e2m` 会直接进入交互式 English2Meaning Home 页面，不会在启动时要求输入文本路径。按 `Enter` 或 `O` 调用 macOS 原生文件选择器，也可以启动时传入视频：
+处理一个 URL：
 
 ```bash
-e2m /path/to/input-video.mp4
+cv2a "https://www.bilibili.com/video/..."
 ```
 
-原来的独立脚本方式仍然可用：
+多个 URL 默认顺序执行，不会并发下载、并发 Whisper 或并发 LLM：
 
 ```bash
-/Users/alan/English2Meaning/.venv/bin/python /Users/alan/English2Meaning/tui.py
+cv2a "URL1" "URL2" "URL3"
 ```
 
-## 自动运行
-
-默认命令完成完整最小链路：音频提取、Whisper、local visual selector、校验、article.md、定点截帧和 bundle：
+大量 URL 使用文本文件：
 
 ```bash
-/Users/alan/English2Meaning/.venv/bin/python \
-  /Users/alan/English2Meaning/pipeline.py \
-  /path/to/input-video.mp4 \
-  --output /Users/alan/English2Meaning/runs/my-video
+cv2a --batch "$HOME/urls.txt"
 ```
 
-默认 selector 实际使用：
+批处理文件规则：
 
-- 模型：`mlx-community/Qwen3-4B-Instruct-2507-4bit`
-- runtime：`mlx-lm 0.31.3`
-- 本机模型目录占用约 2.1G；Hub 权重文件元数据为 2,263,022,417 bytes
-- 输出仍是当前既有 points 契约，不增加字段：
+- 一行一个 URL；
+- 纯空行忽略；
+- 以 `#` 开头的行是注释并忽略；
+- 其他行按原始顺序保留；
+- 不会静默去重，重复 URL 会成为两个独立 task；
+- 一个 task 失败后继续下一个 task。
 
-```json
-[
-  {"time_s": 72.84, "reason": "API diagram is likely visible.", "confidence": 0.9}
-]
-```
-
-selector 会把通过校验的结果写成 `visual-points.json`，然后默认每个点截取前后各一张截图。
-
-## 调试和兼容运行
-
-只做音频、ASR、transcript 和 prompt，不运行 selector：
-
-```bash
-/Users/alan/English2Meaning/.venv/bin/python \
-  /Users/alan/English2Meaning/pipeline.py /path/to/input-video.mp4 \
-  --output /Users/alan/English2Meaning/runs/my-video \
-  --asr-only
-```
-
-只复用已有 transcript 重新跑 selector，不重新跑 Whisper：
-
-```bash
-/Users/alan/English2Meaning/.venv/bin/python \
-  /Users/alan/English2Meaning/pipeline.py /path/to/input-video.mp4 \
-  --output /Users/alan/English2Meaning/runs/my-video \
-  --selector-only --force
-```
-
-只用手工或外部 LLM 返回的既有 points JSON 截帧，保留原有两阶段兼容路径：
-
-```bash
-/Users/alan/English2Meaning/.venv/bin/python \
-  /Users/alan/English2Meaning/pipeline.py \
-  /path/to/input-video.mp4 \
-  --output /Users/alan/English2Meaning/runs/my-video \
-  --points /path/to/visual-points.json \
-  --force
-```
-
-只复用已有 transcript 和 points 截帧，不运行 ASR：
-
-```bash
-/Users/alan/English2Meaning/.venv/bin/python \
-  /Users/alan/English2Meaning/pipeline.py /path/to/input-video.mp4 \
-  --output /Users/alan/English2Meaning/runs/my-video \
-  --points /path/to/visual-points.json \
-  --frames-only --force
-```
-
-`--force` 在已有相同视频、模型和语言的 `transcript.json` 时会复用音频和 ASR 结果。`--no-selector` 等同于只生成旧式 prompt；默认不需要人工复制 prompt 或 JSON。
-
-## Faithful Reading Article
-
-完整运行会使用已经部署的 `mlx-community/Qwen3-4B-Instruct-2507-4bit`，通过现有 `mlx-lm` runtime 从 transcript 生成 `article.md`。它是 faithful reading article，不是 summary、翻译或知识笔记：优先保留原信息、词汇、例子、类比和解释顺序，只整理口语结构、去掉 filler，并修复明显的 ASR 断句；`source fidelity > writing quality`。
-
-也可以单独对已有 transcript 生成文章，不重新运行 Whisper：
-
-```bash
-/Users/alan/English2Meaning/.venv/bin/python \
-  /Users/alan/English2Meaning/article_generator.py \
-  /Users/alan/English2Meaning/runs/my-video/transcript.json \
-  --output /Users/alan/English2Meaning/runs/my-video/article.md \
-  --force
-```
-
-## TUI v2 日常入口
-
-TUI 使用 Python 3.12 自带的 `curses`，不增加 TUI framework 依赖。普通用户不需要配置 output directory；仍可通过 CLI 的 `--output` 指定输出目录。
-
-Home 页面：
-
-- `[Enter]` 或 `[O]`：通过 `osascript` 打开 macOS 原生文件选择器
-- `[Q]`：退出
-
-选择视频后：
-
-- `[Enter]`：确认并运行 pipeline
-- `[C]`：重新选择视频
-- `[Q]`：返回 Home
-
-完成后：
-
-- `[A]`：查看 `article.md`
-- `[T]`：查看 `transcript.txt`
-- `[I]`：用 Finder 打开 `frames/`
-- `[O]`：用 Finder 打开 run output
-- `[N]`：选择并处理下一个视频
-- `[D]`：查看内部 debug 文件和原始日志
-- `[Q]`：退出
-
-运行过程中主界面只显示 Audio、Whisper ASR、Transcript / prompt、Visual Selection、Article、Frames 和 Obsidian 的 `✓/●/○` 状态；pipeline 原始 stdout 只保留在 Details 中。`Q` 会请求停止当前 subprocess。
-
-文件选择器不限制扩展名；实际能否处理由 `ffprobe` 和 `ffmpeg` 对 container/codecs 的读取能力决定。
-
-## 输出
-
-### User Outputs
-
-日常使用只需要以下三个产物：
-
-- `article.md`：忠实整理后的英文阅读文章，不是总结或翻译
-- `transcript.txt`：带时间段的英文 transcript
-- `frames/`：visual points 附近的 JPG 截图
-
-完成完整 pipeline 后，`article.md` 还会被复制到固定目录 `/Users/alan/Obsidian/E2M`。run output 中的原始 `article.md` 始终保留。
-
-### Internal Outputs
-
-以下文件用于缓存、调试和交给多模态模型，不是日常阅读入口：
-
-- `audio-16khz-mono.wav`：ffmpeg 抽出的 ASR 输入
-- `transcript.json`：`segments[].start/end/text` 与 `segments[].words[].start/end`
-- `visual-points.json`：local selector 返回并通过校验的 points
-- `selector.json`：实际模型、runtime、耗时和点数
-- `frames.json`：每个点、偏移、实际截取时间和文件路径
-- `visual_selection_prompt.md`：selector contract；时间戳使用数值秒
-- `analysis_bundle.md`：当前输出文件清单和截图索引
-
-## Obsidian mirror
-
-镜像只做文件复制，不重新调用 LLM，也不修改 article 内容。目标文件名取输入视频的 stem：
+批处理会显示 task 状态和结束摘要：
 
 ```text
-How OAuth Works.mkv
-→ /Users/alan/Obsidian/E2M/How OAuth Works.md
+[1/3] running stage=Source URL1
+[1/3] success run=.../runs/...
+[2/3] failed stage=Audio: ...
+[3/3] success run=.../runs/...
+Total: 3
+Success: 2
+Failed: 1
 ```
 
-如果目标已存在，会依次使用 ` (2)`, ` (3)` 等后缀，绝不静默覆盖。Obsidian 是 secondary output：复制失败时会显示精确错误，但 article、transcript、frames 等核心 pipeline 仍可成功完成。
+失败摘要包括 URL、失败阶段和简明原因。原始 debug 信息保存在失败 task 的 run 目录中。全局 prerequisite（例如系统没有 `ffmpeg`）缺失时会在队列开始前 fail fast。
 
-## MKV 实测
+常用参数：
 
-E2M 不按扩展名限制输入；输入兼容性取决于当前 `ffmpeg` 是否能够读取对应 container/codecs。MKV 已使用当前环境中用户 Downloads 的实际文件完成测试：
+```bash
+# 单 URL 指定独立 run 目录
+cv2a "URL" --output "$HOME/ChineseVideo2Article/runs/my-run"
 
-`/Users/alan/Downloads/What is liquidity？.mkv`
+# 批处理时 --output 指定 runs 根目录
+cv2a --batch "$HOME/urls.txt" --output "$HOME/ChineseVideo2Article/runs"
 
-`ffprobe` 实际返回：
+# 只做 audio、ASR 和 transcript
+cv2a "URL" --asr-only
 
-- container：`matroska,webm`
-- duration：`95.061s`
-- video：H.264 High，1920×1080
-- audio：Opus，48 kHz，2 channels
+# 逐 task 校验后复用缓存，并允许覆盖 article.md
+cv2a "URL" --force
+```
 
-pipeline 成功完成 ffmpeg 音频抽取、Whisper、visual selector、article 和截帧；抽出的 ASR 音频为 PCM s16le、16 kHz、单声道。该样本 selector 返回 0 visual points，因此 frames 数量为 0，这是合法结果。第二次完整运行生成了 `What is liquidity？ (2).md`，验证了同名冲突处理。
+文章 token 控制参数（仅在确有需要时覆盖）：
 
-## A/B 实测记录
+```bash
+cv2a "URL" --article-max-tokens 2048
+cv2a "URL" --article-context-tokens CONTEXT_TOKENS
+cv2a "URL" --article-chunk-tokens INPUT_TOKENS
+```
 
-测试视频：YouTube `What is an API? (in 3 minutes)`，yt-dlp 元数据确认时长 205 秒；下载后的 MP4 由 ffprobe 确认时长 204.594 秒、854×480、H.264 + Opus。抽音频后为 204.593 秒、16 kHz、单声道 PCM WAV。
+`--force` 或显式复用已有 run 时，CV2A 会逐 task 核验 source URL、ASR model、`language=zh`、transcript schema、segment contract 以及 16 kHz mono WAV。只有完全匹配才复用；不会仅因为 `transcript.json` 存在就直接复用。
 
-| 方案 | 输入 | 时间 | 结果 |
-|---|---:|---:|---|
-| Whisper large-v3-turbo / MLX | 204.593 s | 约 16 s | 44 segments；返回原生 segment/word timestamps；3,615 文本字符 |
-| Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B | 204.593 s | 232.29 s | 607 word timestamps；3,462 文本字符；需两套权重 |
+## TUI queue
 
-Qwen 初次使用 `max_new_tokens=512` 时出现中后段截断；按官方长音频提示提高到 2,048 后文本恢复完整，但速度和部署复杂度仍明显高于 Whisper。因此最终构建不保留 Qwen 运行时，仅保留 A/B 结果 JSON 作为记录。
+不带 URL 运行会进入 Python 3.12 自带的 `curses` TUI：
 
-## 已验证的端到端输出
+```bash
+cv2a
+```
 
-`runs/e2e-api/` 是 baseline 的手工 points fixture 样例，包含 3 个点和 9 张截图。
+主页面支持：
 
-`runs/phase2-api/` 是接入 local selector 后的自动样例：同一 204.594 秒 API 视频得到 44 个 transcript segments、5 个 points 和 15 张截图；points 均通过既有 `time_s/reason/confidence` 校验。
+```text
+ChineseVideo2Article
 
-本地 selector 的当前 warm-run 记录：模型加载约 1.6–2.8 秒，生成约 14.0–20.4 秒，单次 selector 约 18.3–25.9 秒；完整 warm pipeline 的 `/usr/bin/time -l` 最大常驻内存约 2.86–3.49 GB，第一次下载样本的峰值为 4.19 GB。第一次下载不计入上述日常推理时间。
+Queue:
+1. ○ Source       https://...
+2. ○ Pending      https://...
 
-## Article 三视频验证
+[Enter] Run Queue
+[A] Add URL
+[D] Delete Selected
+[C] Clear Queue
+[Q] Quit
+```
 
-使用已有的三条本地测试视频，并通过 `--force` 复用已验证的 Whisper transcript；selector 和 article 均实际重新运行。以下是最终输出中的可读结果：
+运行期间显示 `Task 2 / 5` 和当前阶段：`Source`、`Audio`、`Whisper ASR`、`Transcript`、`Article`、`Obsidian`。完成后可以查看当前 article、transcript、run output、debug/details、batch summary，并用 `[N]` 建立下一批 queue。TUI 不再打开本地视频文件选择器，也没有视觉选择、截图或图像阶段。按 `[Q]` 会请求终止当前 pipeline 子进程并结束当前 queue；普通 task 失败则继续后续 task。
 
-| 视频 | transcript | visual points / frames | article | 检查结果 |
-|---|---:|---:|---:|---|
-| `job-interview.mp4` | 91 segments | 0 / 0 | 2,694 chars，8 段 | 保留完整问答、人物、学历、工作经历、薪资和福利；没有新增事实 |
-| `oidc-flow.mp4` | 84 segments | 6 / 18 | 2,489 chars，5 段 | 保留 Okta、OIDC、Postman、MFA、token、session cookie 和签名信息；没有发现文章额外编造 |
-| `api-in-3-minutes.mp4` | 44 segments | 5 / 15 | 3,603 chars，8 段 | 保留 waiter analogy、航空订票 API 请求/响应流程和 MuleSoft；没有发现额外编造 |
+## 输出目录
 
-三条文章都没有出现总结式改写或明显词汇升级。已知限制是 article generator 忠实继承 transcript 的 ASR 错误，例如 OIDC 视频中的 `GWT analyzer`、API 视频中的 `software options`；它不会擅自用外部知识改正这些词。
+默认项目目录和 runs 目录都是当前安装目录下的：
 
-在本机的三次集成运行中，Whisper 均由已有缓存复用；selector + article + 截帧总耗时约 31.65–35.33 秒，selector 约 13.33–15.05 秒，article 约 14.99–19.16 秒，最大常驻内存约 2.86 GB。完整首次下载模型的峰值不计入日常运行时间。
+```text
+$HOME/ChineseVideo2Article/
+├── acquisition.py
+├── article_generator.py
+├── batch.py
+├── mlx_runtime.py
+├── pipeline.py
+├── transcript.py
+├── tui.py
+├── .venv/
+├── runs/
+└── README.md
+```
 
-## Selector 小规模 A/B
+每个 URL 都有独立 run，目录名来自 yt-dlp 实际返回的 title/id，并经过安全文件名处理：
 
-| 模型 | 实际权重文件 | 观察 | 决策 |
-|---|---:|---|---|
-| `mlx-community/Qwen3-1.7B-4bit` | 968,080,210 bytes | 有截断、重复点和视觉召回不稳定 | 淘汰 |
-| `mlx-community/Qwen2.5-1.5B-Instruct-4bit` | 868,628,559 bytes | 出现 fenced/非法 JSON 和普通叙述误选 | 淘汰 |
-| `mlx-community/Qwen2.5-3B-Instruct-4bit` | 1,736,293,090 bytes | 有一次返回 `start_s/end_s`，偏离既有 `time_s` 契约 | 淘汰 |
-| `mlx-community/Qwen3-4B-Instruct-2507-4bit` | 2,263,022,417 bytes | 当前 prompt 下返回合法既有契约；API 样本 5 点、OIDC 样本 6 点、普通 interview 0 点 | 保留 |
+```text
+runs/
+├── 视频标题-BVxxxx/
+│   ├── metadata.json
+│   ├── downloaded-audio.*
+│   ├── audio-16khz-mono.wav
+│   ├── transcript.json
+│   ├── transcript.txt
+│   ├── article_chunks.json
+│   ├── article.md
+│   ├── analysis_bundle.md
+│   └── *.stderr.log / *.stdout.log
+└── failed-xxxxxxxxxxxx/
+    ├── metadata.stderr.log
+    └── error.json
+```
 
-本地测试视频、音频、模型缓存和 `runs/` 生成物只用于验证，baseline 提交中不包含这些文件；它们仍保留在本机的 `/Users/alan/English2Meaning` 目录。
+`metadata.json` 保存 yt-dlp 实际返回的 metadata，并记录原始 source URL。`transcript.json` 保留 segment timestamps 和 word timestamps。`article_chunks.json` 保存 chunk index、segment ids、源时间范围和输入 token 数，方便追溯文章生成使用了哪些连续 transcript 范围。
+
+主 pipeline 的 audio、ASR、transcript、article 成功后，article 会复制到：
+
+```text
+$HOME/Obsidian/CV2A
+```
+
+mirror 是 secondary output。目标已经存在时依次使用 `Title.md`、`Title (2).md`、`Title (3).md`，绝不静默覆盖。mirror 失败会在 bundle 和终端中显示 warning，不会把已成功的主 pipeline 判为失败。
+
+## 环境变量
+
+可选配置全部使用 `CV2A_` 前缀：
+
+```text
+CV2A_WHISPER_MODEL
+CV2A_ARTICLE_MODEL
+CV2A_ARTICLE_MAX_TOKENS
+CV2A_ARTICLE_CONTEXT_TOKENS
+CV2A_OBSIDIAN_DIR
+```
+
+配置只使用 `CV2A_` 前缀，也没有单独的图像选择模型参数。
+
+## 当前限制
+
+- 本地运行需要 Apple Silicon、Python 3.12 和 MLX 运行时；模型首次下载需要磁盘空间和网络。
+- Bilibili 是否可处理由当前 yt-dlp extractor 的实际行为决定；CV2A 不写脆弱的 BV/av 正则，也不绕过平台限制。
+- 当前批处理严格顺序执行，不做并发下载、并发 ASR 或并发文章模型推理。
+- 当前版本只处理中文 ASR 到中文文章，不做翻译、多语言、OCR、截图、scene detection、评论、弹幕、speaker diarization、VAD、Web UI、数据库、RAG 或自动事实搜索。
+- 如果 transcript 本身有 ASR 误识别，文章会保持接近 transcript，不用外部知识擅自修正。
+- 没有用户指定的真实 Bilibili URL，因此本项目的正式验证包含 mock acquisition、fixture、单元测试和 smoke tests；真实 Bilibili acquisition / ASR E2E 尚未使用用户指定 URL 验证。

@@ -1,88 +1,46 @@
 #!/usr/bin/env python3
-"""Thin curses frontend for the standalone English2Meaning pipeline."""
+"""CLI and Python 3.12 curses queue UI for ChineseVideo2Article."""
 
 from __future__ import annotations
 
 import argparse
 import curses
-import datetime as dt
-import json
-import math
 import os
-import re
 import select
-import shutil
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-
-PROJECT_DIR = Path(__file__).resolve().parent
-PIPELINE = PROJECT_DIR / "pipeline.py"
-OBSIDIAN_MIRROR_DIR = Path("/Users/alan/Obsidian/E2M")
-PIPELINE_STAGES = (
-    "Audio",
-    "Whisper ASR",
-    "Transcript / prompt",
-    "Visual Selection",
-    "Article",
-    "Frames",
-    "Obsidian",
+from batch import BatchSummary, BatchTask, format_summary, make_tasks, parse_batch_file, run_batch
+from pipeline import (
+    DEFAULT_ARTICLE_MAX_TOKENS,
+    DEFAULT_ARTICLE_MODEL,
+    DEFAULT_RUNS_DIR,
+    DEFAULT_WHISPER_MODEL,
+    PipelineError,
+    check_prerequisites,
+    process_url,
 )
 
 
-@dataclass
-class VideoInfo:
-    duration_s: float | None = None
-    container: str | None = None
-    error: str | None = None
+PROJECT_DIR = Path(__file__).resolve().parent
+PIPELINE = PROJECT_DIR / "pipeline.py"
+PIPELINE_STAGES = ("Source", "Audio", "Whisper ASR", "Transcript", "Article", "Obsidian")
 
 
 @dataclass
-class StageState:
-    status: str = "pending"  # pending, running, done, failed
-    elapsed_s: float | None = None
-
-
-def new_stage_states() -> dict[str, StageState]:
-    return {name: StageState() for name in PIPELINE_STAGES}
-
-
-@dataclass
-class State:
-    video: Path | None = None
-    video_info: VideoInfo | None = None
-    output: Path | None = None
-    output_explicit: bool = False
-    view: str = "home"
-    stage: str = "等待输入"
-    result: str = ""
-    elapsed_s: float | None = None
-    log: list[str] = field(default_factory=list)
-    metrics: dict[str, int] = field(default_factory=dict)
-    stages: dict[str, StageState] = field(default_factory=new_stage_states)
-    mirror_path: Path | None = None
-    mirror_error: str | None = None
+class TuiState:
+    queue: list[BatchTask] = field(default_factory=list)
+    selected: int = 0
+    current_index: int | None = None
+    current_stage: str = "Pending"
+    current_output: Path | None = None
+    logs: dict[int, list[str]] = field(default_factory=dict)
+    summary: BatchSummary | None = None
+    view: str = "queue"
     message: str = ""
-
-
-def clean_path(value: str) -> Path:
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        value = value[1:-1]
-    return Path(value).expanduser().resolve()
-
-
-def default_output(video: Path) -> Path:
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    return PROJECT_DIR / "runs" / f"{video.stem}-{stamp}"
-
-
-def add_log(state: State, message: str) -> None:
-    state.log.append(message)
-    del state.log[:-120]
 
 
 def put(stdscr: curses.window, row: int, text: str, attribute: int = 0) -> None:
@@ -99,360 +57,71 @@ def is_enter(key: int) -> bool:
     return key in (10, 13, curses.KEY_ENTER)
 
 
-def probe_video(video: Path) -> VideoInfo:
-    """Read only metadata that ffprobe actually returns; never infer it."""
-
-    ffprobe = shutil.which("ffprobe")
-    if ffprobe is None:
-        return VideoInfo(error="找不到 ffprobe，无法读取视频 metadata")
-    result = subprocess.run(
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration,format_name",
-            "-of",
-            "json",
-            str(video),
-        ],
-        check=False,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        return VideoInfo(error=f"ffprobe 读取失败：{detail or '未知错误'}")
-    try:
-        payload = json.loads(result.stdout)
-        metadata = payload["format"]
-        duration = float(metadata["duration"])
-        container = str(metadata["format_name"])
-        if not math.isfinite(duration) or duration <= 0 or not container:
-            raise ValueError
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        detail = str(exc) or "metadata 字段缺失或无效"
-        return VideoInfo(error=f"ffprobe 返回的 metadata 无效：{detail}")
-    return VideoInfo(duration_s=duration, container=container)
+def status_symbol(status: str) -> str:
+    return {"pending": "○", "running": "●", "success": "✓", "failed": "!"}.get(status, "?")
 
 
-def choose_video_file() -> tuple[Path | None, str | None]:
-    """Open Apple's native file picker without restricting extensions."""
-
-    osascript = shutil.which("osascript")
-    if osascript is None:
-        return None, "找不到 macOS osascript，无法打开原生文件选择器"
-    script = (
-        'set chosenFile to choose file with prompt '
-        '"Choose a video for English2Meaning"\n'
-        "return POSIX path of chosenFile"
-    )
-    result = subprocess.run(
-        [osascript, "-e", script],
-        check=False,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        lowered = detail.lower()
-        if "user canceled" in lowered or "user cancelled" in lowered:
-            return None, None
-        return None, f"文件选择器失败：{detail or '未知错误'}"
-    raw_path = result.stdout.strip()
-    if not raw_path:
-        return None, None
-    selected = clean_path(raw_path)
-    if not selected.is_file():
-        return None, f"文件选择器返回的路径不是文件：{selected}"
-    return selected, None
-
-
-def select_video(state: State, video: Path) -> None:
-    video = video.expanduser().resolve()
-    if not video.is_file():
-        state.video = None
-        state.video_info = None
-        state.view = "home"
-        state.message = f"找不到视频文件：{video}"
-        return
-    state.video = video
-    state.video_info = probe_video(video)
-    state.view = "selected"
-    state.stage = "等待运行"
-    state.result = ""
-    state.elapsed_s = None
-    state.metrics = {}
-    state.stages = new_stage_states()
-    state.mirror_path = None
-    state.mirror_error = None
-    state.message = ""
-    if not state.output_explicit:
-        state.output = None
-
-
-def pick_video(stdscr: curses.window, state: State) -> None:
-    """Temporarily release curses so the native macOS dialog owns the UI."""
-
-    try:
-        curses.def_prog_mode()
-        curses.endwin()
-    except curses.error:
-        pass
-    try:
-        selected, error = choose_video_file()
-    finally:
-        try:
-            curses.reset_prog_mode()
-            stdscr.clear()
-            stdscr.refresh()
-        except curses.error:
-            pass
-    if error:
-        state.message = error
-    elif selected is not None:
-        select_video(state, selected)
-
-
-def read_metrics(output: Path | None) -> dict[str, int]:
-    if output is None:
-        return {}
-    metrics: dict[str, int] = {}
-    try:
-        transcript = json.loads((output / "transcript.json").read_text(encoding="utf-8"))
-        metrics["segments"] = len(transcript.get("segments", []))
-    except (OSError, json.JSONDecodeError):
-        pass
-    try:
-        points = json.loads((output / "visual-points.json").read_text(encoding="utf-8"))
-        if isinstance(points, dict):
-            points = points.get("points", [])
-        metrics["points"] = len(points) if isinstance(points, list) else 0
-    except (OSError, json.JSONDecodeError):
-        pass
-    try:
-        frames = json.loads((output / "frames.json").read_text(encoding="utf-8"))
-        metrics["frames"] = sum(
-            len(point.get("frames", []))
-            for point in frames.get("points", [])
-            if isinstance(point, dict)
+def draw_queue(stdscr: curses.window, state: TuiState) -> None:
+    stdscr.erase()
+    put(stdscr, 0, "ChineseVideo2Article", curses.A_BOLD)
+    put(stdscr, 2, "Queue:")
+    if not state.queue:
+        put(stdscr, 4, "<empty>")
+    for row, task in enumerate(state.queue, start=4):
+        marker = ">" if task.index - 1 == state.selected else " "
+        put(
+            stdscr,
+            row,
+            f"{marker} {task.index}. {status_symbol(task.status)} {task.stage:<12} {task.url}",
         )
-    except (OSError, json.JSONDecodeError):
-        pass
-    if (output / "article.md").is_file():
-        metrics["article"] = 1
-    return metrics
-
-
-def set_stage(
-    state: State,
-    name: str,
-    status: str,
-    elapsed_s: float | None = None,
-) -> None:
-    stage = state.stages[name]
-    stage.status = status
-    if elapsed_s is not None:
-        stage.elapsed_s = elapsed_s
-
-
-def complete_stages_before(state: State, name: str) -> None:
-    for stage_name in PIPELINE_STAGES:
-        if stage_name == name:
-            break
-        if state.stages[stage_name].status == "pending":
-            set_stage(state, stage_name, "done")
-
-
-def update_stage_from_line(state: State, line: str) -> None:
-    """Parse the markers emitted by the current six-stage pipeline."""
-
-    if "[1/6]" in line:
-        if "复用" in line:
-            set_stage(state, "Audio", "done")
-            set_stage(state, "Whisper ASR", "done")
-            set_stage(state, "Transcript / prompt", "running")
-            state.stage = "Transcript / prompt"
-        else:
-            set_stage(state, "Audio", "running")
-            state.stage = "Audio"
-        return
-    if "[2/6]" in line:
-        set_stage(state, "Audio", "done")
-        set_stage(state, "Whisper ASR", "running")
-        state.stage = "Whisper ASR"
-        return
-    if "[3/6]" in line:
-        set_stage(state, "Audio", "done")
-        set_stage(state, "Whisper ASR", "done")
-        set_stage(state, "Transcript / prompt", "running")
-        state.stage = "Transcript / prompt"
-        return
-    if "ASR seconds:" in line:
-        match = re.search(r"ASR seconds:\s*([0-9.]+)", line)
-        elapsed = float(match.group(1)) if match else None
-        set_stage(state, "Whisper ASR", "done", elapsed)
-        return
-    if "[4/6]" in line:
-        set_stage(state, "Transcript / prompt", "done")
-        if "使用 points JSON" in line:
-            set_stage(state, "Visual Selection", "done")
-            state.stage = "Visual Selection"
-        else:
-            set_stage(state, "Visual Selection", "running")
-            state.stage = "Visual Selection"
-        return
-    if "selector points:" in line:
-        match = re.search(r"elapsed:\s*([0-9.]+)s", line)
-        elapsed = float(match.group(1)) if match else None
-        set_stage(state, "Visual Selection", "done", elapsed)
-        state.stage = "Visual Selection"
-        return
-    if "[5/6]" in line:
-        complete_stages_before(state, "Article")
-        set_stage(state, "Article", "running")
-        state.stage = "Article"
-        return
-    if "article chars:" in line:
-        match = re.search(r"elapsed:\s*([0-9.]+)s", line)
-        elapsed = float(match.group(1)) if match else None
-        set_stage(state, "Article", "done", elapsed)
-        state.stage = "Article"
-        return
-    if "[6/6]" in line:
-        complete_stages_before(state, "Frames")
-        set_stage(state, "Frames", "running")
-        state.stage = "Frames"
-        return
-    if line.startswith("visual points:") and "frames:" in line:
-        set_stage(state, "Frames", "done")
-        state.stage = "Frames"
-        return
-    if line.startswith("[Obsidian] success:"):
-        mirror_text = line[len("[Obsidian] success:") :].strip()
-        state.mirror_path = Path(mirror_text)
-        set_stage(state, "Obsidian", "done")
-        return
-    if line.startswith("[Obsidian] failed:"):
-        state.mirror_error = line[len("[Obsidian] failed:") :].strip()
-        set_stage(state, "Obsidian", "failed")
-
-
-def draw_stage(stdscr: curses.window, row: int, name: str, state: State) -> None:
-    item = state.stages[name]
-    symbol = {
-        "done": "✓",
-        "running": "●",
-        "failed": "!",
-        "pending": "○",
-    }[item.status]
-    text = f"{symbol} {name}"
-    if item.elapsed_s is not None:
-        text += f"    {item.elapsed_s:.2f}s"
-    put(stdscr, row, text)
-
-
-def draw_home(stdscr: curses.window, state: State) -> None:
-    stdscr.erase()
-    put(stdscr, 0, "English2Meaning", curses.A_BOLD)
-    put(stdscr, 3, "No video selected")
-    put(stdscr, 5, "[Enter] Open Video")
-    put(stdscr, 6, "[O] Open Video")
-    put(stdscr, 8, "Obsidian:")
-    put(stdscr, 9, str(OBSIDIAN_MIRROR_DIR))
     if state.message:
-        put(stdscr, 11, f"! {state.message}")
+        put(stdscr, max(6, len(state.queue) + 6), f"! {state.message}")
     height, _ = stdscr.getmaxyx()
-    put(stdscr, height - 2, "[Q] Quit")
+    put(stdscr, height - 3, "↑/↓ Select  [A] Add URL  [D] Delete  [C] Clear")
+    put(stdscr, height - 2, "[Enter] Run Queue  [Q] Quit")
     stdscr.refresh()
 
 
-def draw_selected(stdscr: curses.window, state: State) -> None:
+def draw_running(stdscr: curses.window, state: TuiState) -> None:
     stdscr.erase()
-    put(stdscr, 0, "English2Meaning", curses.A_BOLD)
-    if state.video is None:
-        draw_home(stdscr, state)
-        return
-    info = state.video_info
-    put(stdscr, 2, "Video:")
-    put(stdscr, 3, state.video.name)
-    put(stdscr, 5, "Path:")
-    put(stdscr, 6, str(state.video))
-    row = 8
-    if info and info.duration_s is not None:
-        put(stdscr, row, f"Duration: {info.duration_s:.2f}s")
-        row += 1
-    if info and info.container:
-        put(stdscr, row, f"Container: {info.container}")
-        row += 1
-    put(stdscr, row, f"Extension: {state.video.suffix or '<none>'}")
-    row += 2
-    if info and info.error:
-        put(stdscr, row, f"! Metadata error: {info.error}")
+    put(stdscr, 0, "ChineseVideo2Article", curses.A_BOLD)
+    current = state.current_index or 0
+    put(stdscr, 2, f"Task {current} / {len(state.queue)}")
+    if state.queue and 0 < current <= len(state.queue):
+        put(stdscr, 3, state.queue[current - 1].url)
+    put(stdscr, 5, f"Current stage: {state.current_stage}")
+    for row, stage in enumerate(PIPELINE_STAGES, start=7):
+        if stage == state.current_stage:
+            symbol = "●"
+        elif current and state.queue[current - 1].stage == "Done":
+            symbol = "✓"
+        else:
+            symbol = "○"
+        put(stdscr, row, f"{symbol} {stage}")
     height, _ = stdscr.getmaxyx()
-    put(stdscr, height - 2, "[Enter] Run  [C] Change Video  [Q] Back / Quit")
+    put(stdscr, height - 2, "[Q] Stop current task and end this queue")
     stdscr.refresh()
 
 
-def draw_running(stdscr: curses.window, state: State) -> None:
+def draw_summary(stdscr: curses.window, state: TuiState) -> None:
     stdscr.erase()
-    put(stdscr, 0, "English2Meaning", curses.A_BOLD)
-    put(stdscr, 2, f"Running: {state.video.name if state.video else '<unknown>'}")
-    put(stdscr, 3, f"Current: {state.stage}")
-    for row, name in enumerate(PIPELINE_STAGES, start=5):
-        draw_stage(stdscr, row, name, state)
-    height, _ = stdscr.getmaxyx()
-    put(stdscr, height - 2, "[Q] Stop current run")
-    stdscr.refresh()
-
-
-def draw_results(stdscr: curses.window, state: State) -> None:
-    stdscr.erase()
-    put(stdscr, 0, "English2Meaning", curses.A_BOLD)
-    put(stdscr, 2, "✓ Complete" if state.result == "成功" else f"! {state.result or 'Failed'}")
-    if state.video:
-        put(stdscr, 3, f"Video: {state.video.name}")
-    if state.elapsed_s is not None:
-        put(stdscr, 4, f"Total: {state.elapsed_s:.2f}s")
-    if state.output:
-        put(stdscr, 6, f"Run output: {state.output}")
-    put(stdscr, 8, f"Article: {'✓ article.md' if state.metrics.get('article') else 'not available'}")
-    put(stdscr, 9, f"Transcript: {state.metrics.get('segments', 0)} segments")
-    put(
-        stdscr,
-        10,
-        f"Visual points: {state.metrics.get('points', 0)}    "
-        f"Images: {state.metrics.get('frames', 0)}",
-    )
-    put(stdscr, 12, "Obsidian:")
-    if state.mirror_path:
-        put(stdscr, 13, f"✓ {state.mirror_path}")
-    elif state.mirror_error:
-        put(stdscr, 13, "! Obsidian copy failed")
-        put(stdscr, 14, state.mirror_error)
+    put(stdscr, 0, "ChineseVideo2Article", curses.A_BOLD)
+    summary = state.summary
+    if summary is None:
+        put(stdscr, 3, "No batch summary")
     else:
-        put(stdscr, 13, "○ no mirror status")
+        put(stdscr, 2, f"Total: {summary.total}")
+        put(stdscr, 3, f"Success: {summary.success}")
+        put(stdscr, 4, f"Failed: {summary.failed}")
+        for row, task in enumerate(summary.tasks, start=6):
+            suffix = f" — {task.error}" if task.status == "failed" else ""
+            put(stdscr, row, f"{task.index}. {status_symbol(task.status)} {task.stage} {task.url}{suffix}")
     if state.message:
-        put(stdscr, 16, f"! {state.message}")
+        put(stdscr, max(12, len(state.queue) + 8), f"! {state.message}")
     height, _ = stdscr.getmaxyx()
-    put(stdscr, height - 3, "[A] Article  [T] Transcript  [I] Images  [O] Open Output")
-    put(stdscr, height - 2, "[N] New Video  [D] Details  [Q] Quit")
+    put(stdscr, height - 3, "[A] Article  [T] Transcript  [O] Open Output  [D] Details")
+    put(stdscr, height - 2, "[N] New Queue  [Q] Quit")
     stdscr.refresh()
-
-
-def draw_main(stdscr: curses.window, state: State) -> None:
-    if state.view == "selected":
-        draw_selected(stdscr, state)
-    elif state.view == "running":
-        draw_running(stdscr, state)
-    elif state.view == "results":
-        draw_results(stdscr, state)
-    else:
-        draw_home(stdscr, state)
 
 
 def show_lines(stdscr: curses.window, title: str, lines: list[str]) -> None:
@@ -480,83 +149,77 @@ def show_lines(stdscr: curses.window, title: str, lines: list[str]) -> None:
             offset = max(offset - visible, 0)
 
 
-def show_output_file(stdscr: curses.window, title: str, path: Path) -> None:
+def add_url(stdscr: curses.window, state: TuiState) -> None:
+    height, _ = stdscr.getmaxyx()
+    put(stdscr, height - 4, "URL: ")
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        lines = [f"无法读取 {path}: {exc}"]
-    show_lines(stdscr, f"{title} · {path}", lines or ["<空>"])
-
-
-def show_details(stdscr: curses.window, state: State) -> None:
-    if state.output is None:
-        show_lines(stdscr, "Details", ["还没有 run output"])
-        return
-    files = (
-        "visual-points.json",
-        "selector.json",
-        "frames.json",
-        "visual_selection_prompt.md",
-        "audio-16khz-mono.wav",
-        "transcript.json",
-        "analysis_bundle.md",
-    )
-    lines = [f"Run output: {state.output}", ""]
-    lines.extend(["--- pipeline stdout ---", *state.log, ""])
-    for filename in files:
-        path = state.output / filename
-        lines.extend([f"--- {filename} ---", str(path)])
+        curses.curs_set(1)
+    except curses.error:
+        pass
+    curses.echo()
+    try:
+        raw = stdscr.getstr(height - 4, 5, 4096).decode("utf-8", errors="replace").strip()
+    finally:
+        curses.noecho()
         try:
-            content = path.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError) as exc:
-            content = [f"无法读取或不是文本文件：{exc}"]
-        lines.extend(content or ["<空>"])
-        lines.append("")
-    show_lines(stdscr, f"Details · {state.output}", lines)
+            curses.curs_set(0)
+        except curses.error:
+            pass
+    if raw:
+        state.queue.append(BatchTask(index=len(state.queue) + 1, url=raw))
+        state.selected = len(state.queue) - 1
+        state.message = ""
+    else:
+        state.message = "URL 不能为空"
 
 
-def open_images(stdscr: curses.window, state: State) -> None:
-    if state.output is None:
+def delete_selected(state: TuiState) -> None:
+    if not state.queue:
         return
-    frames_dir = state.output / "frames"
-    if frames_dir.is_dir():
-        subprocess.run(["open", str(frames_dir)], check=False)
-        state.message = f"已请求 Finder 打开图片目录：{frames_dir}"
-        return
-    show_lines(stdscr, "Images", [f"找不到图片目录：{frames_dir}"])
+    del state.queue[state.selected]
+    for index, task in enumerate(state.queue, start=1):
+        task.index = index
+    state.selected = min(state.selected, max(len(state.queue) - 1, 0))
 
 
-def open_output(state: State) -> None:
-    if state.output and state.output.exists():
-        subprocess.run(["open", str(state.output)], check=False)
-        state.message = f"已请求 Finder 打开：{state.output}"
+def _pipeline_command(task: BatchTask, args: argparse.Namespace) -> list[str]:
+    command = [sys.executable, str(PIPELINE), task.url]
+    if args.output:
+        command.extend(["--output-root", str(args.output.expanduser().resolve())])
+    if args.force:
+        command.append("--force")
+    if args.asr_only:
+        command.append("--asr-only")
+    command.extend(["--whisper-model", args.whisper_model, "--article-model", args.article_model])
+    command.extend(["--article-max-tokens", str(args.article_max_tokens)])
+    if args.article_context_tokens is not None:
+        command.extend(["--article-context-tokens", str(args.article_context_tokens)])
+    if args.article_chunk_tokens is not None:
+        command.extend(["--article-chunk-tokens", str(args.article_chunk_tokens)])
+    if args.obsidian_dir:
+        command.extend(["--obsidian-dir", str(args.obsidian_dir.expanduser().resolve())])
+    return command
 
 
-def run_pipeline(stdscr: curses.window, state: State) -> None:
-    if state.video is None or not state.video.is_file():
-        state.view = "home"
-        state.message = "请输入一个存在的视频文件。"
-        return
-    if state.output is None:
-        state.output = default_output(state.video)
-    if not PIPELINE.is_file():
-        state.view = "results"
-        state.result = "失败"
-        state.message = f"找不到 pipeline.py：{PIPELINE}"
-        return
+def _record_pipeline_line(state: TuiState, task: BatchTask, line: str) -> None:
+    state.logs.setdefault(task.index, []).append(line)
+    state.logs[task.index] = state.logs[task.index][-160:]
+    if line.startswith("Run output:"):
+        task.run_dir = Path(line.split(":", 1)[1].strip())
+    if line.startswith("run:") and task.run_dir is None:
+        task.run_dir = Path(line.split(":", 1)[1].strip())
+    if line.startswith("[") and "]" in line:
+        stage = line[1 : line.find("]")]
+        if stage in PIPELINE_STAGES:
+            task.stage = stage
+            state.current_stage = stage
+        elif stage == "Done":
+            task.stage = "Done"
+            state.current_stage = "Done"
 
-    command = [sys.executable, str(PIPELINE), str(state.video), "--output", str(state.output)]
-    state.view = "running"
-    state.stage = "启动"
-    state.result = "运行中"
-    state.elapsed_s = None
-    state.metrics = {}
-    state.stages = new_stage_states()
-    state.mirror_path = None
-    state.mirror_error = None
-    state.message = ""
-    state.log.clear()
-    started = time.monotonic()
+
+def _run_one_subprocess(stdscr: curses.window, state: TuiState, task: BatchTask, args: argparse.Namespace) -> bool:
+    command = _pipeline_command(task, args)
     try:
         process = subprocess.Popen(
             command,
@@ -565,20 +228,15 @@ def run_pipeline(stdscr: curses.window, state: State) -> None:
             stderr=subprocess.STDOUT,
         )
     except OSError as exc:
-        state.view = "results"
-        state.result = "失败"
-        state.message = f"无法启动 pipeline：{exc}"
-        return
-
+        task.status = "failed"
+        task.stage = "Source"
+        task.error = f"无法启动 pipeline：{exc}"
+        return False
     assert process.stdout is not None
     descriptor = process.stdout.fileno()
     os.set_blocking(descriptor, False)
     buffer = b""
-    interrupted = False
-    try:
-        curses.curs_set(0)
-    except curses.error:
-        pass
+    stop_requested = False
     stdscr.nodelay(True)
     try:
         while process.poll() is None:
@@ -595,17 +253,14 @@ def run_pipeline(stdscr: curses.window, state: State) -> None:
                     for part in parts:
                         line = part.decode("utf-8", errors="replace").strip()
                         if line:
-                            add_log(state, line)
-                            update_stage_from_line(state, line)
+                            _record_pipeline_line(state, task, line)
             key = stdscr.getch()
             if key in (ord("q"), ord("Q")):
                 process.terminate()
-                interrupted = True
-                add_log(state, "已请求停止当前运行……")
+                stop_requested = True
                 break
             draw_running(stdscr, state)
-
-        if interrupted:
+        if stop_requested:
             try:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
@@ -621,97 +276,252 @@ def run_pipeline(stdscr: curses.window, state: State) -> None:
                 buffer += chunk.replace(b"\r", b"\n")
         except BlockingIOError:
             pass
-        if buffer.strip():
-            for part in buffer.split(b"\n"):
-                line = part.decode("utf-8", errors="replace").strip()
-                if line:
-                    add_log(state, line)
-                    update_stage_from_line(state, line)
+        for part in buffer.split(b"\n"):
+            line = part.decode("utf-8", errors="replace").strip()
+            if line:
+                _record_pipeline_line(state, task, line)
     finally:
         stdscr.nodelay(False)
-
-    state.elapsed_s = time.monotonic() - started
-    if interrupted:
-        state.result = "已停止"
-        state.stage = "已停止"
-    elif process.returncode == 0:
-        state.result = "成功"
-        state.stage = "完成"
-        state.metrics = read_metrics(state.output)
-    else:
-        state.result = f"失败（退出码 {process.returncode}）"
-        state.stage = "失败"
-        for name in PIPELINE_STAGES:
-            if state.stages[name].status == "running":
-                set_stage(state, name, "failed")
-                break
-        state.message = next((line for line in reversed(state.log) if line), "pipeline 失败")
-    state.view = "results"
-    draw_results(stdscr, state)
-
-
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("video", nargs="?", type=Path, help="可选：启动时直接指定视频")
-    parser.add_argument("--output", type=Path, help="可选：指定输出目录；省略时自动生成")
-    return parser.parse_args(argv)
+    if stop_requested:
+        task.status = "failed"
+        task.stage = state.current_stage or "Source"
+        task.error = "用户停止当前任务"
+        return False
+    if process.returncode == 0:
+        task.status = "success"
+        task.stage = "Done"
+        if task.run_dir:
+            state.current_output = task.run_dir
+        return True
+    task.status = "failed"
+    if task.run_dir:
+        state.current_output = task.run_dir
+    task.error = next(
+        (line for line in reversed(state.logs.get(task.index, [])) if line),
+        f"pipeline exited with {process.returncode}",
+    )
+    return False
 
 
-def app(stdscr: curses.window, args: argparse.Namespace) -> None:
+def run_tui_queue(stdscr: curses.window, state: TuiState, args: argparse.Namespace) -> None:
+    try:
+        check_prerequisites()
+    except PipelineError as exc:
+        state.message = str(exc)
+        state.view = "queue"
+        return
+    state.message = ""
     try:
         curses.curs_set(0)
     except curses.error:
         pass
-    state = State(
-        output=args.output.expanduser().resolve() if args.output else None,
-        output_explicit=args.output is not None,
-    )
-    if args.video is not None:
-        select_video(state, args.video)
+    for task in state.queue:
+        if task.status in ("success", "failed"):
+            continue
+        state.current_index = task.index
+        state.current_stage = "Source"
+        task.status = "running"
+        task.stage = "Source"
+        draw_running(stdscr, state)
+        ok = _run_one_subprocess(stdscr, state, task, args)
+        if not ok and task.error == "用户停止当前任务":
+            for pending in state.queue:
+                if pending.status == "pending":
+                    pending.error = "队列因用户停止而未运行"
+            break
+    state.current_index = None
+    state.summary = BatchSummary(state.queue)
+    state.view = "summary"
 
+
+def show_task_file(stdscr: curses.window, state: TuiState, filename: str, title: str) -> None:
+    if state.current_output is None:
+        show_lines(stdscr, title, ["当前没有成功任务的 run output"])
+        return
+    path = state.current_output / filename
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        lines = [f"无法读取 {path}: {exc}"]
+    show_lines(stdscr, f"{title} · {path}", lines or ["<空>"])
+
+
+def show_details(stdscr: curses.window, state: TuiState) -> None:
+    if state.current_output is None:
+        show_lines(stdscr, "Details", ["当前没有成功任务的 run output"])
+        return
+    files = (
+        "metadata.json",
+        "metadata.stderr.log",
+        "audio-download.stderr.log",
+        "audio-normalize.stderr.log",
+        "transcript.json",
+        "transcript.txt",
+        "article_chunks.json",
+        "analysis_bundle.md",
+        "error.json",
+    )
+    lines = [f"Run output: {state.current_output}", ""]
+    task_index = max((task.index for task in state.queue if task.run_dir == state.current_output), default=None)
+    if task_index is not None:
+        lines.extend(["--- pipeline output ---", *state.logs.get(task_index, []), ""])
+    for filename in files:
+        path = state.current_output / filename
+        lines.extend([f"--- {filename} ---", str(path)])
+        try:
+            content = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            content = [f"无法读取或不是文本文件：{exc}"]
+        lines.extend(content or ["<空>"])
+        lines.append("")
+    show_lines(stdscr, f"Details · {state.current_output}", lines)
+
+
+def open_output(state: TuiState) -> None:
+    if state.current_output and state.current_output.exists():
+        subprocess.run(["open", str(state.current_output)], check=False)
+        state.message = f"已请求打开：{state.current_output}"
+
+
+def draw_main(stdscr: curses.window, state: TuiState) -> None:
+    if state.view == "summary":
+        draw_summary(stdscr, state)
+    elif state.view == "running":
+        draw_running(stdscr, state)
+    else:
+        draw_queue(stdscr, state)
+
+
+def tui_app(stdscr: curses.window, state: TuiState, args: argparse.Namespace) -> None:
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    stdscr.keypad(True)
     while True:
         draw_main(stdscr, state)
         key = stdscr.getch()
-        if state.view == "home":
+        if state.view == "queue":
             if key in (ord("q"), ord("Q")):
                 return
-            if is_enter(key) or key in (ord("o"), ord("O")):
-                pick_video(stdscr, state)
-            continue
-        if state.view == "selected":
-            if is_enter(key):
-                run_pipeline(stdscr, state)
+            if key in (curses.KEY_DOWN, ord("j")) and state.queue:
+                state.selected = min(state.selected + 1, len(state.queue) - 1)
+            elif key in (curses.KEY_UP, ord("k")) and state.queue:
+                state.selected = max(state.selected - 1, 0)
+            elif key in (ord("a"), ord("A")):
+                add_url(stdscr, state)
+            elif key in (ord("d"), ord("D")):
+                delete_selected(state)
             elif key in (ord("c"), ord("C")):
-                pick_video(stdscr, state)
-            elif key in (ord("q"), ord("Q")):
-                state.video = None
-                state.video_info = None
-                state.view = "home"
+                state.queue.clear()
+                state.selected = 0
                 state.message = ""
+            elif is_enter(key):
+                if not state.queue:
+                    state.message = "请先加入至少一个 URL"
+                else:
+                    state.view = "running"
+                    run_tui_queue(stdscr, state, args)
+        elif state.view == "running":
             continue
-        if state.view == "running":
-            # run_pipeline owns input polling while the subprocess is alive.
-            continue
-        if key in (ord("a"), ord("A")) and state.output:
-            show_output_file(stdscr, "Article", state.output / "article.md")
-        elif key in (ord("t"), ord("T")) and state.output:
-            show_output_file(stdscr, "Transcript", state.output / "transcript.txt")
-        elif key in (ord("i"), ord("I")):
-            open_images(stdscr, state)
-        elif key in (ord("o"), ord("O")):
-            open_output(state)
-        elif key in (ord("n"), ord("N")):
-            pick_video(stdscr, state)
-        elif key in (ord("d"), ord("D")):
-            show_details(stdscr, state)
-        elif key in (ord("q"), ord("Q")):
-            return
+        else:
+            if key in (ord("q"), ord("Q")):
+                return
+            if key in (ord("a"), ord("A")):
+                show_task_file(stdscr, state, "article.md", "Article")
+            elif key in (ord("t"), ord("T")):
+                show_task_file(stdscr, state, "transcript.txt", "Transcript")
+            elif key in (ord("o"), ord("O")):
+                open_output(state)
+            elif key in (ord("d"), ord("D")):
+                show_details(stdscr, state)
+            elif key in (ord("n"), ord("N")):
+                state.queue.clear()
+                state.selected = 0
+                state.summary = None
+                state.current_output = None
+                state.logs.clear()
+                state.message = ""
+                state.view = "queue"
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("urls", nargs="*", help="一个或多个 Bilibili URL；多个 URL 顺序执行")
+    parser.add_argument("--batch", type=Path, help="URL 文本文件；一行一个 URL，# 开头为注释")
+    parser.add_argument("--output", type=Path, help="单 URL 时为 run 目录；批处理时为 runs 根目录")
+    parser.add_argument("--force", action="store_true", help="按 contract 校验后逐任务复用缓存")
+    parser.add_argument("--asr-only", action="store_true", help="只完成音频、ASR 和 transcript")
+    parser.add_argument("--whisper-model", default=DEFAULT_WHISPER_MODEL)
+    parser.add_argument("--article-model", default=DEFAULT_ARTICLE_MODEL)
+    parser.add_argument("--article-max-tokens", type=int, default=DEFAULT_ARTICLE_MAX_TOKENS)
+    parser.add_argument("--article-context-tokens", type=int)
+    parser.add_argument("--article-chunk-tokens", type=int)
+    parser.add_argument("--obsidian-dir", type=Path)
+    return parser.parse_args(argv)
+
+
+def collect_urls(args: argparse.Namespace) -> list[str]:
+    if args.batch and args.urls:
+        raise ValueError("--batch 不能与位置参数 URL 同时使用")
+    if args.batch:
+        return parse_batch_file(args.batch)
+    if not args.urls:
+        return []
+    return [url.strip() for url in args.urls if url.strip()]
+
+
+def run_cli(args: argparse.Namespace, urls: list[str]) -> int:
+    try:
+        binaries = check_prerequisites()
+    except PipelineError as exc:
+        print(f"[{exc.stage}] {exc}", file=sys.stderr)
+        return 1
+    tasks = make_tasks(urls)
+    single_output = args.output if len(tasks) == 1 and not args.batch else None
+    output_root = args.output if single_output is None and args.output else DEFAULT_RUNS_DIR
+
+    def executor(task: BatchTask, progress) -> object:
+        return process_url(
+            task.url,
+            output_dir=single_output,
+            output_root=output_root,
+            force=args.force,
+            asr_only=args.asr_only,
+            whisper_model=args.whisper_model,
+            article_model=args.article_model,
+            article_max_tokens=args.article_max_tokens,
+            article_context_tokens=args.article_context_tokens,
+            article_chunk_tokens=args.article_chunk_tokens,
+            obsidian_dir=args.obsidian_dir,
+            binaries=binaries,
+            progress=progress,
+        )
+
+    def on_update(task: BatchTask, total: int) -> None:
+        if task.status == "running":
+            print(f"[{task.index}/{total}] running stage={task.stage} {task.url}", flush=True)
+        elif task.status == "success":
+            print(f"[{task.index}/{total}] success run={task.result.run_dir}", flush=True)
+        elif task.status == "failed":
+            print(f"[{task.index}/{total}] failed stage={task.stage}: {task.error}", flush=True)
+
+    summary = run_batch(tasks, executor, on_update=on_update)
+    print(format_summary(summary))
+    return 1 if summary.failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        curses.wrapper(app, args)
+        urls = collect_urls(args)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if urls:
+        return run_cli(args, urls)
+    try:
+        curses.wrapper(tui_app, TuiState(), args)
     except KeyboardInterrupt:
         return 130
     return 0
