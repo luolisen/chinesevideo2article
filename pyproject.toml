@@ -13,4 +13,4 @@ dependencies = []
 cv2a = "tui:main"
 
 [tool.setuptools]
-py-modules = ["acquisition", "article_generator", "batch", "mlx_runtime", "pipeline", "transcript", "tui"]
+py-modules = ["acquisition", "article_generator", "batch", "knowledge", "mlx_runtime", "pipeline", "source_metadata", "transcript", "tui"]

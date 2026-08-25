@@ -52,6 +52,23 @@ class AcquisitionTests(unittest.TestCase):
             self.assertIn("real yt-dlp stderr", str(context.exception))
             self.assertEqual((output / "metadata.stderr.log").read_text(), "real yt-dlp stderr")
 
+    def test_knowledge_is_project_wrapper_metadata_not_ytdlp_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "metadata.json"
+            raw = {"id": "BVtest", "title": "中文测试"}
+            acquisition.write_metadata(
+                path,
+                "https://www.bilibili.com/video/BVtest",
+                raw,
+                knowledge="include",
+                knowledge_origin="interactive",
+            )
+            payload = acquisition.load_metadata(path)
+            self.assertEqual(payload["knowledge"], "include")
+            self.assertEqual(payload["knowledge_origin"], "interactive")
+            self.assertEqual(payload["yt_dlp"], raw)
+            self.assertNotIn("knowledge", payload["yt_dlp"])
+
 
 if __name__ == "__main__":
     unittest.main()

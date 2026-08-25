@@ -37,6 +37,24 @@ class BatchTests(unittest.TestCase):
         self.assertIn("URL2", text)
         self.assertIn("stage: Audio", text)
 
+    def test_knowledge_selection_is_attached_to_each_task(self) -> None:
+        tasks = make_tasks(
+            ["URL1", "URL2"],
+            knowledge="include",
+            knowledge_origin="explicit",
+        )
+        self.assertEqual([task.knowledge for task in tasks], ["include", "include"])
+        self.assertEqual([task.knowledge_origin for task in tasks], ["explicit", "explicit"])
+
+        seen: list[str] = []
+
+        def executor(task, _progress):
+            seen.append(task.knowledge)
+            return task.knowledge
+
+        run_batch(tasks, executor)
+        self.assertEqual(seen, ["include", "include"])
+
 
 if __name__ == "__main__":
     unittest.main()

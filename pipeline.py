@@ -24,7 +24,6 @@ from acquisition import (
     download_audio,
     fetch_metadata,
     load_metadata,
-    metadata_display_value,
     write_metadata,
 )
 from article_generator import (
@@ -33,14 +32,16 @@ from article_generator import (
     ArticleGenerationError,
     ArticleGenerator,
 )
+from knowledge import KnowledgeValue, argparse_knowledge, validate_knowledge
 from mlx_runtime import MLXRuntimeError
+from source_metadata import SourceMetadata, extract_source_metadata, prepend_frontmatter
 from transcript import TRANSCRIPT_SCHEMA, load_transcript, normalize_segments, write_transcript_text
 
 
 DEFAULT_WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_LANGUAGE = "zh"
 DEFAULT_RUNS_DIR = Path(__file__).resolve().parent / "runs"
-DEFAULT_OBSIDIAN_DIR = Path.home() / "Obsidian" / "CV2A"
+DEFAULT_OBSIDIAN_DIR = Path.home() / "Obsidian" / "Sources" / "CV2A"
 DEFAULT_ARTICLE_MAX_TOKENS = int(
     os.environ.get("CV2A_ARTICLE_MAX_TOKENS", str(DEFAULT_ARTICLE_MAX_TOKENS))
 )
@@ -80,9 +81,26 @@ class PipelineResult:
     reused_transcript: bool = False
 
 
+def resolve_obsidian_dir(
+    explicit: Path | None = None,
+    *,
+    environ: dict[str, str] | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Resolve explicit CLI, environment, then the default Source directory."""
+
+    if explicit is not None:
+        return Path(explicit).expanduser().resolve()
+    environment = os.environ if environ is None else environ
+    configured = environment.get("CV2A_OBSIDIAN_DIR")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    base = (home or Path.home()).expanduser().resolve()
+    return base / "Obsidian" / "Sources" / "CV2A"
+
+
 def default_obsidian_dir() -> Path:
-    configured = os.environ.get("CV2A_OBSIDIAN_DIR")
-    return Path(configured).expanduser().resolve() if configured else DEFAULT_OBSIDIAN_DIR
+    return resolve_obsidian_dir()
 
 
 def safe_filename(value: str, *, fallback: str = "video", limit: int = RUN_NAME_LIMIT) -> str:
@@ -207,21 +225,15 @@ def normalize_audio(ffmpeg: str, source_audio: Path, target_audio: Path, output_
     )
 
 
-def _metadata_title(metadata: dict[str, Any], source_url: str) -> str:
-    return metadata_display_value(metadata, "title") or metadata_display_value(metadata, "id") or (
-        "video-" + hashlib.sha256(source_url.encode("utf-8")).hexdigest()[:12]
-    )
-
-
-def _metadata_id(metadata: dict[str, Any], source_url: str) -> str:
-    return metadata_display_value(metadata, "id") or hashlib.sha256(
-        source_url.encode("utf-8")
-    ).hexdigest()[:12]
-
-
 def build_run_name(metadata: dict[str, Any], source_url: str) -> str:
-    title = safe_filename(_metadata_title(metadata, source_url))
-    identifier = safe_filename(_metadata_id(metadata, source_url), fallback="source")
+    raw_metadata = metadata.get("yt_dlp", metadata)
+    source_metadata = extract_source_metadata(raw_metadata, source_url)
+    title = safe_filename(source_metadata.title)
+    identifier = safe_filename(
+        source_metadata.source_id
+        or hashlib.sha256(source_url.encode("utf-8")).hexdigest()[:12],
+        fallback="source",
+    )
     return safe_filename(f"{title}-{identifier}")
 
 
@@ -261,6 +273,7 @@ def _cached_transcript_matches(
     source_url: str,
     whisper_model: str,
     language: str,
+    knowledge: str | None = None,
 ) -> bool:
     try:
         metadata = load_metadata(run_dir / "metadata.json")
@@ -272,17 +285,24 @@ def _cached_transcript_matches(
         and transcript.get("source_url") == source_url
         and transcript.get("model") == whisper_model
         and transcript.get("language") == language
+        and (knowledge is None or metadata.get("knowledge") == knowledge)
         and (run_dir / "audio-16khz-mono.wav").is_file()
         and (run_dir / "transcript.txt").is_file()
     )
 
 
-def find_cached_run(root: Path, source_url: str, whisper_model: str, language: str) -> Path | None:
+def find_cached_run(
+    root: Path,
+    source_url: str,
+    whisper_model: str,
+    language: str,
+    knowledge: str | None = None,
+) -> Path | None:
     if not root.is_dir():
         return None
     for candidate in sorted(root.iterdir()):
         if candidate.is_dir() and not candidate.name.startswith("."):
-            if _cached_transcript_matches(candidate, source_url, whisper_model, language):
+            if _cached_transcript_matches(candidate, source_url, whisper_model, language, knowledge):
                 return candidate
     return None
 
@@ -302,6 +322,8 @@ def _prepare_run(
     force: bool,
     whisper_model: str,
     language: str,
+    knowledge: KnowledgeValue,
+    knowledge_origin: str,
     ytdlp: str,
 ) -> tuple[Path, dict[str, Any], bool]:
     if output_dir is not None:
@@ -313,7 +335,9 @@ def _prepare_run(
                     f"输出目录非空：{run_dir}；换一个目录或加 --force",
                     run_dir=run_dir,
                 )
-            if not _cached_transcript_matches(run_dir, source_url, whisper_model, language):
+            if not _cached_transcript_matches(
+                run_dir, source_url, whisper_model, language, knowledge
+            ):
                 raise PipelineError(
                     "Source",
                     "已有 run 不满足 source URL/ASR model/language/transcript contract，拒绝静默复用",
@@ -323,7 +347,13 @@ def _prepare_run(
         run_dir.mkdir(parents=True, exist_ok=True)
         try:
             metadata = fetch_metadata(source_url, run_dir, ytdlp=ytdlp)
-            write_metadata(run_dir / "metadata.json", source_url, metadata)
+            write_metadata(
+                run_dir / "metadata.json",
+                source_url,
+                metadata,
+                knowledge=knowledge,
+                knowledge_origin=knowledge_origin,
+            )
         except AcquisitionError as exc:
             error = PipelineError(exc.stage, str(exc), run_dir=run_dir, stderr=exc.stderr)
             _record_error(run_dir, error)
@@ -332,7 +362,7 @@ def _prepare_run(
 
     output_root.mkdir(parents=True, exist_ok=True)
     if force:
-        cached = find_cached_run(output_root, source_url, whisper_model, language)
+        cached = find_cached_run(output_root, source_url, whisper_model, language, knowledge)
         if cached is not None:
             return cached, _load_existing_metadata(cached), True
 
@@ -340,7 +370,13 @@ def _prepare_run(
     staging.mkdir(parents=True, exist_ok=False)
     try:
         metadata = fetch_metadata(source_url, staging, ytdlp=ytdlp)
-        write_metadata(staging / "metadata.json", source_url, metadata)
+        write_metadata(
+            staging / "metadata.json",
+            source_url,
+            metadata,
+            knowledge=knowledge,
+            knowledge_origin=knowledge_origin,
+        )
     except AcquisitionError as exc:
         failed = _failure_dir(output_root, source_url)
         shutil.move(str(staging), str(failed))
@@ -352,12 +388,11 @@ def _prepare_run(
     return run_dir, load_metadata(run_dir / "metadata.json"), False
 
 
-def mirror_article(article: Path, metadata: dict[str, Any], target_dir: Path) -> Path:
-    """Mirror using the real yt-dlp title and never overwrite an existing note."""
+def mirror_article(article: Path, source_metadata: SourceMetadata, target_dir: Path) -> Path:
+    """Mirror the complete run article using its real title, without overwrite."""
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    title = metadata_display_value(metadata, "title") or metadata_display_value(metadata, "id") or "video"
-    stem = safe_filename(title)
+    stem = safe_filename(source_metadata.title)
     suffix = 1
     while True:
         filename = f"{stem}.md" if suffix == 1 else f"{stem} ({suffix}).md"
@@ -375,7 +410,8 @@ def write_bundle(
     path: Path,
     *,
     source_url: str,
-    metadata: dict[str, Any],
+    source_metadata: SourceMetadata,
+    knowledge_origin: str,
     transcript: dict[str, Any],
     article: Path | None,
     article_chunks: Path | None,
@@ -383,14 +419,14 @@ def write_bundle(
     obsidian_error: str | None,
     reused_transcript: bool,
 ) -> None:
-    title = metadata_display_value(metadata, "title") or metadata_display_value(metadata, "id") or "unknown"
     lines = [
         "# ChineseVideo2Article run",
         "",
         f"- Source URL: `{source_url}`",
-        f"- Title: `{title}`",
+        f"- Title: `{source_metadata.title}`",
         f"- ASR model: `{transcript['model']}`",
         f"- Language: `{transcript['language']}`",
+        f"- Knowledge: `{source_metadata.knowledge}` (origin: `{knowledge_origin}`)",
         f"- Duration: `{float(transcript['duration_s']):.3f}` seconds",
         f"- Reused transcript: `{str(reused_transcript).lower()}`",
         "",
@@ -403,7 +439,7 @@ def write_bundle(
         "- `transcript.txt`: readable timestamped transcript",
     ]
     if article is not None:
-        lines.append("- `article.md`: chunked, faithful Chinese article")
+        lines.append("- `article.md`: deterministic Source frontmatter + chunked, faithful Chinese article")
     if article_chunks is not None:
         lines.append("- `article_chunks.json`: deterministic chunk/time traceability")
     if obsidian_path is not None:
@@ -432,6 +468,8 @@ def process_url(
     article_context_tokens: int | None = None,
     article_chunk_tokens: int | None = None,
     obsidian_dir: Path | None = None,
+    knowledge: str = "exclude",
+    knowledge_origin: str = "non-interactive-default",
     binaries: dict[str, str] | None = None,
     progress: ProgressCallback | None = None,
 ) -> PipelineResult:
@@ -442,6 +480,10 @@ def process_url(
         raise PipelineError("Source", "output_dir 与 output_root 不能同时指定")
     if article_max_tokens < 1:
         raise PipelineError("Article", "文章最大生成 token 数必须是正整数")
+    try:
+        selected_knowledge = validate_knowledge(knowledge)
+    except ValueError as exc:
+        raise PipelineError("Knowledge", str(exc)) from exc
     binaries = binaries or check_prerequisites()
     root = output_root.expanduser().resolve() if output_root else DEFAULT_RUNS_DIR
     output_dir = output_dir.expanduser().resolve() if output_dir else None
@@ -455,15 +497,23 @@ def process_url(
             force=force,
             whisper_model=whisper_model,
             language=DEFAULT_LANGUAGE,
+            knowledge=selected_knowledge,
+            knowledge_origin=knowledge_origin,
             ytdlp=binaries["yt-dlp"],
         )
         emit(progress, "Source", f"run: {run_dir}")
+        try:
+            source_metadata = extract_source_metadata(
+                metadata["yt_dlp"], source_url, knowledge=selected_knowledge
+            )
+        except (KeyError, ValueError) as exc:
+            raise PipelineError("Source", str(exc), run_dir=run_dir) from exc
 
         audio = run_dir / "audio-16khz-mono.wav"
         transcript_json = run_dir / "transcript.json"
         transcript_text = run_dir / "transcript.txt"
         reused_transcript = reused and _cached_transcript_matches(
-            run_dir, source_url, whisper_model, DEFAULT_LANGUAGE
+            run_dir, source_url, whisper_model, DEFAULT_LANGUAGE, selected_knowledge
         )
         if reused_transcript:
             transcript_payload = load_transcript(transcript_json)
@@ -532,7 +582,8 @@ def process_url(
             write_bundle(
                 run_dir / "analysis_bundle.md",
                 source_url=source_url,
-                metadata=metadata,
+                source_metadata=source_metadata,
+                knowledge_origin=knowledge_origin,
                 transcript=transcript_payload,
                 article=None,
                 article_chunks=None,
@@ -545,23 +596,30 @@ def process_url(
         emit(progress, "Article", f"chunked faithful restructuring with {article_model}")
         article_path = run_dir / "article.md"
         article_chunks_path = run_dir / "article_chunks.json"
+        article_body_path = run_dir / ".cv2a-article-body.md"
         try:
             generator = ArticleGenerator(article_model, context_tokens=article_context_tokens)
             generator.write_article(
                 transcript_json,
-                article_path,
+                article_body_path,
                 max_tokens=article_max_tokens,
                 max_input_tokens=article_chunk_tokens,
-                overwrite=force or not article_path.exists(),
+                overwrite=True,
                 manifest_path=article_chunks_path,
+            )
+            article_body = article_body_path.read_text(encoding="utf-8")
+            article_path.write_text(
+                prepend_frontmatter(article_body, source_metadata), encoding="utf-8"
             )
         except (ArticleGenerationError, MLXRuntimeError) as exc:
             raise PipelineError("Article", str(exc), run_dir=run_dir) from exc
+        finally:
+            article_body_path.unlink(missing_ok=True)
 
         emit(progress, "Obsidian", "mirror article.md")
-        mirror_target = obsidian_dir.expanduser().resolve() if obsidian_dir else default_obsidian_dir()
+        mirror_target = resolve_obsidian_dir(obsidian_dir)
         try:
-            obsidian_path = mirror_article(article_path, metadata, mirror_target)
+            obsidian_path = mirror_article(article_path, source_metadata, mirror_target)
         except (OSError, shutil.Error) as exc:
             obsidian_error = str(exc)
             print(f"[Obsidian] warning: {obsidian_error}", flush=True)
@@ -569,7 +627,8 @@ def process_url(
         write_bundle(
             run_dir / "analysis_bundle.md",
             source_url=source_url,
-            metadata=metadata,
+            source_metadata=source_metadata,
+            knowledge_origin=knowledge_origin,
             transcript=transcript_payload,
             article=article_path,
             article_chunks=article_chunks_path,
@@ -617,7 +676,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--article-max-tokens", type=int, default=DEFAULT_ARTICLE_MAX_TOKENS)
     parser.add_argument("--article-context-tokens", type=int)
     parser.add_argument("--article-chunk-tokens", type=int)
-    parser.add_argument("--obsidian-dir", type=Path, help="Obsidian mirror 目录；默认 $HOME/Obsidian/CV2A")
+    parser.add_argument("--knowledge", type=argparse_knowledge, choices=("include", "exclude"))
+    parser.add_argument(
+        "--obsidian-dir",
+        type=Path,
+        help="Obsidian Source mirror 目录；默认 $HOME/Obsidian/Sources/CV2A",
+    )
     return parser.parse_args(argv)
 
 
@@ -637,6 +701,8 @@ def main(argv: list[str] | None = None) -> int:
             article_context_tokens=args.article_context_tokens,
             article_chunk_tokens=args.article_chunk_tokens,
             obsidian_dir=args.obsidian_dir,
+            knowledge=args.knowledge or "exclude",
+            knowledge_origin="explicit" if args.knowledge else "non-interactive-default",
             binaries=binaries,
         )
     except PipelineError as exc:

@@ -14,6 +14,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from batch import BatchSummary, BatchTask, format_summary, make_tasks, parse_batch_file, run_batch
+from knowledge import (
+    KnowledgeSelectionCancelled,
+    argparse_knowledge,
+    knowledge_symbol,
+    resolve_knowledge,
+    validate_knowledge,
+)
 from pipeline import (
     DEFAULT_ARTICLE_MAX_TOKENS,
     DEFAULT_ARTICLE_MODEL,
@@ -72,7 +79,8 @@ def draw_queue(stdscr: curses.window, state: TuiState) -> None:
         put(
             stdscr,
             row,
-            f"{marker} {task.index}. {status_symbol(task.status)} {task.stage:<12} {task.url}",
+            f"{marker} {task.index}. {status_symbol(task.status)} {knowledge_symbol(task.knowledge)} "
+            f"{task.stage:<12} {task.url}",
         )
     if state.message:
         put(stdscr, max(6, len(state.queue) + 6), f"! {state.message}")
@@ -89,6 +97,8 @@ def draw_running(stdscr: curses.window, state: TuiState) -> None:
     put(stdscr, 2, f"Task {current} / {len(state.queue)}")
     if state.queue and 0 < current <= len(state.queue):
         put(stdscr, 3, state.queue[current - 1].url)
+        task = state.queue[current - 1]
+        put(stdscr, 4, f"Knowledge: {task.knowledge} ({knowledge_symbol(task.knowledge)})")
     put(stdscr, 5, f"Current stage: {state.current_stage}")
     for row, stage in enumerate(PIPELINE_STAGES, start=7):
         if stage == state.current_stage:
@@ -149,7 +159,31 @@ def show_lines(stdscr: curses.window, title: str, lines: list[str]) -> None:
             offset = max(offset - visible, 0)
 
 
-def add_url(stdscr: curses.window, state: TuiState) -> None:
+def ask_knowledge_curses(
+    stdscr: curses.window,
+    explicit: str | None = None,
+) -> tuple[str, str] | None:
+    if explicit is not None:
+        return validate_knowledge(explicit), "explicit"
+    height, _ = stdscr.getmaxyx()
+    put(stdscr, height - 8, "是否将这份资料加入知识库候选池？")
+    put(stdscr, height - 7, "[Y] 是：允许后续提炼为 Concept/MOC")
+    put(stdscr, height - 6, "[N] 否：仅保存为 Source 资料")
+    put(stdscr, height - 5, "[C] 取消")
+    stdscr.refresh()
+    while True:
+        key = stdscr.getch()
+        if key in (ord("y"), ord("Y")):
+            return "include", "tui-interactive"
+        if key in (ord("n"), ord("N")):
+            return "exclude", "tui-interactive"
+        if key in (ord("c"), ord("C"), 27):
+            return None
+        put(stdscr, height - 4, "请输入 Y、N 或 C。")
+        stdscr.refresh()
+
+
+def add_url(stdscr: curses.window, state: TuiState, explicit_knowledge: str | None = None) -> None:
     height, _ = stdscr.getmaxyx()
     put(stdscr, height - 4, "URL: ")
     try:
@@ -166,7 +200,19 @@ def add_url(stdscr: curses.window, state: TuiState) -> None:
         except curses.error:
             pass
     if raw:
-        state.queue.append(BatchTask(index=len(state.queue) + 1, url=raw))
+        selection = ask_knowledge_curses(stdscr, explicit_knowledge)
+        if selection is None:
+            state.message = "已取消，本 URL 未加入队列"
+            return
+        selected, origin = selection
+        state.queue.append(
+            BatchTask(
+                index=len(state.queue) + 1,
+                url=raw,
+                knowledge=selected,
+                knowledge_origin=origin,
+            )
+        )
         state.selected = len(state.queue) - 1
         state.message = ""
     else:
@@ -196,6 +242,7 @@ def _pipeline_command(task: BatchTask, args: argparse.Namespace) -> list[str]:
         command.extend(["--article-context-tokens", str(args.article_context_tokens)])
     if args.article_chunk_tokens is not None:
         command.extend(["--article-chunk-tokens", str(args.article_chunk_tokens)])
+    command.extend(["--knowledge", validate_knowledge(task.knowledge)])
     if args.obsidian_dir:
         command.extend(["--obsidian-dir", str(args.obsidian_dir.expanduser().resolve())])
     return command
@@ -409,7 +456,7 @@ def tui_app(stdscr: curses.window, state: TuiState, args: argparse.Namespace) ->
             elif key in (curses.KEY_UP, ord("k")) and state.queue:
                 state.selected = max(state.selected - 1, 0)
             elif key in (ord("a"), ord("A")):
-                add_url(stdscr, state)
+                add_url(stdscr, state, getattr(args, "knowledge", None))
             elif key in (ord("d"), ord("D")):
                 delete_selected(state)
             elif key in (ord("c"), ord("C")):
@@ -457,7 +504,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--article-max-tokens", type=int, default=DEFAULT_ARTICLE_MAX_TOKENS)
     parser.add_argument("--article-context-tokens", type=int)
     parser.add_argument("--article-chunk-tokens", type=int)
-    parser.add_argument("--obsidian-dir", type=Path)
+    parser.add_argument(
+        "--knowledge",
+        type=argparse_knowledge,
+        choices=("include", "exclude"),
+        help="知识库候选池选择；缺省时交互询问，非交互默认为 exclude",
+    )
+    parser.add_argument(
+        "--obsidian-dir",
+        type=Path,
+        help="Obsidian Source mirror 目录；默认 $HOME/Obsidian/Sources/CV2A",
+    )
     return parser.parse_args(argv)
 
 
@@ -473,11 +530,28 @@ def collect_urls(args: argparse.Namespace) -> list[str]:
 
 def run_cli(args: argparse.Namespace, urls: list[str]) -> int:
     try:
+        selected_knowledge, knowledge_origin = resolve_knowledge(
+            getattr(args, "knowledge", None),
+            interactive=sys.stdin.isatty() and sys.stdout.isatty(),
+        )
+    except KnowledgeSelectionCancelled as exc:
+        print(str(exc), file=sys.stderr)
+        return 130
+    if knowledge_origin == "non-interactive-default":
+        print(
+            "[Knowledge] 未提供 --knowledge 且当前为非交互模式，安全默认 exclude（仅保存为 Source）",
+            flush=True,
+        )
+    try:
         binaries = check_prerequisites()
     except PipelineError as exc:
         print(f"[{exc.stage}] {exc}", file=sys.stderr)
         return 1
-    tasks = make_tasks(urls)
+    tasks = make_tasks(
+        urls,
+        knowledge=selected_knowledge,
+        knowledge_origin=knowledge_origin,
+    )
     single_output = args.output if len(tasks) == 1 and not args.batch else None
     output_root = args.output if single_output is None and args.output else DEFAULT_RUNS_DIR
 
@@ -494,6 +568,8 @@ def run_cli(args: argparse.Namespace, urls: list[str]) -> int:
             article_context_tokens=args.article_context_tokens,
             article_chunk_tokens=args.article_chunk_tokens,
             obsidian_dir=args.obsidian_dir,
+            knowledge=task.knowledge,
+            knowledge_origin=task.knowledge_origin,
             binaries=binaries,
             progress=progress,
         )

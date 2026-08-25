@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from knowledge import validate_knowledge
+
 
 @dataclass
 class CompletedCommand:
@@ -81,12 +83,23 @@ def fetch_metadata(url: str, output_dir: Path, *, ytdlp: str = "yt-dlp") -> dict
         raise
 
 
-def write_metadata(path: Path, source_url: str, extractor_metadata: dict[str, Any]) -> None:
+def write_metadata(
+    path: Path,
+    source_url: str,
+    extractor_metadata: dict[str, Any],
+    *,
+    knowledge: str | None = None,
+    knowledge_origin: str | None = None,
+) -> None:
     payload = {
         "schema": "cv2a.metadata.v1",
         "source_url": source_url,
         "yt_dlp": extractor_metadata,
     }
+    if knowledge is not None:
+        payload["knowledge"] = validate_knowledge(knowledge)
+        if knowledge_origin:
+            payload["knowledge_origin"] = knowledge_origin
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
@@ -99,6 +112,13 @@ def load_metadata(path: Path) -> dict[str, Any]:
         raise ValueError("metadata.json schema 不匹配 CV2A contract")
     if not isinstance(payload.get("source_url"), str) or not isinstance(payload.get("yt_dlp"), dict):
         raise ValueError("metadata.json 缺少 source_url 或 yt_dlp 对象")
+    if "knowledge" in payload:
+        try:
+            validate_knowledge(payload["knowledge"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("metadata.json 的 knowledge 字段无效") from exc
+        if "knowledge_origin" in payload and not isinstance(payload["knowledge_origin"], str):
+            raise ValueError("metadata.json 的 knowledge_origin 字段无效")
     return payload
 
 

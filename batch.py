@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from knowledge import KnowledgeValue, validate_knowledge
+
 
 VALID_STATUSES = ("pending", "running", "success", "failed")
 
@@ -15,6 +17,8 @@ VALID_STATUSES = ("pending", "running", "success", "failed")
 class BatchTask:
     index: int
     url: str
+    knowledge: KnowledgeValue = "exclude"
+    knowledge_origin: str = "task-default"
     status: str = "pending"
     stage: str = "Pending"
     error: str = ""
@@ -57,11 +61,25 @@ def parse_batch_file(path: Path) -> list[str]:
     return urls
 
 
-def make_tasks(urls: Iterable[str]) -> list[BatchTask]:
+def make_tasks(
+    urls: Iterable[str],
+    *,
+    knowledge: str = "exclude",
+    knowledge_origin: str = "task-default",
+) -> list[BatchTask]:
     cleaned = [str(url).strip() for url in urls if str(url).strip()]
     if not cleaned:
         raise ValueError("至少需要一个非空 URL")
-    return [BatchTask(index=index, url=url) for index, url in enumerate(cleaned, start=1)]
+    selected = validate_knowledge(knowledge)
+    return [
+        BatchTask(
+            index=index,
+            url=url,
+            knowledge=selected,
+            knowledge_origin=knowledge_origin,
+        )
+        for index, url in enumerate(cleaned, start=1)
+    ]
 
 
 def run_batch(
