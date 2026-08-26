@@ -553,7 +553,10 @@ def run_cli(args: argparse.Namespace, urls: list[str]) -> int:
         knowledge_origin=knowledge_origin,
     )
     single_output = args.output if len(tasks) == 1 and not args.batch else None
-    output_root = args.output if single_output is None and args.output else DEFAULT_RUNS_DIR
+    # A single explicit --output is the run directory itself; only batch
+    # input uses that path as an output root. Passing both values makes the
+    # pipeline reject an otherwise valid documented CLI invocation.
+    output_root = args.output if single_output is None and args.output else None
 
     def executor(task: BatchTask, progress) -> object:
         return process_url(
