@@ -36,6 +36,8 @@ class KnowledgeTests(unittest.TestCase):
             ("include", "interactive"),
         )
         self.assertIn(KNOWLEDGE_PROMPT, output)
+        self.assertIn("是否加入知识库？", KNOWLEDGE_PROMPT)
+        self.assertNotIn("MOC", KNOWLEDGE_PROMPT)
         self.assertEqual(
             resolve_knowledge(None, interactive=True, input_fn=iter(["N"]).__next__)[0],
             "exclude",
