@@ -102,6 +102,15 @@ class TuiCliTests(unittest.TestCase):
         self.assertEqual(process.call_args.kwargs["knowledge"], "exclude")
         self.assertEqual(process.call_args.kwargs["knowledge_origin"], "non-interactive-default")
 
+    def test_single_explicit_output_is_forwarded_as_run_directory_only(self) -> None:
+        args = parse_args(["URL", "--output", "/tmp/cv2a-run"])
+        with patch("tui.check_prerequisites", return_value={"yt-dlp": "yt-dlp", "ffmpeg": "ffmpeg", "ffprobe": "ffprobe"}), patch(
+            "tui.process_url", return_value=SimpleNamespace(run_dir=Path("/tmp/cv2a-run"))
+        ) as process:
+            self.assertEqual(run_cli(args, ["URL"]), 0)
+        self.assertEqual(process.call_args.kwargs["output_dir"], Path("/tmp/cv2a-run"))
+        self.assertIsNone(process.call_args.kwargs["output_root"])
+
 
 if __name__ == "__main__":
     unittest.main()
