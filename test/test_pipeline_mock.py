@@ -33,7 +33,7 @@ class FakeArticleGenerator:
 
     def write_article(self, transcript_path, output_path, **kwargs):
         payload = json.loads(Path(transcript_path).read_text(encoding="utf-8"))
-        output_path.write_text("第一段中文。\n\n第二段中文。\n", encoding="utf-8")
+        output_path.write_text("第一段中文。\n\n第二段中文，提到澳大利亚打工度假签证。\n", encoding="utf-8")
         kwargs["manifest_path"].write_text(
             json.dumps(
                 {
@@ -97,7 +97,10 @@ class PipelineMockTests(unittest.TestCase):
             article = (result.run_dir / "article.md").read_text(encoding="utf-8")
             self.assertTrue(article.startswith("---\n"))
             self.assertIn("knowledge: include", article)
-            self.assertEqual(strip_source_frontmatter(article), "第一段中文。\n\n第二段中文。\n")
+            self.assertEqual(
+                strip_source_frontmatter(article),
+                "第一段中文。\n\n第二段中文，提到澳大利亚打工度假签证。\n",
+            )
             payload = json.loads((result.run_dir / "transcript.json").read_text(encoding="utf-8"))
             self.assertEqual(payload["language"], "zh")
             self.assertEqual([segment["id"] for segment in payload["segments"]], [0, 1])

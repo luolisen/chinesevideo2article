@@ -10,9 +10,9 @@ from typing import Literal
 
 KnowledgeValue = Literal["include", "exclude"]
 KNOWLEDGE_VALUES = ("include", "exclude")
-KNOWLEDGE_PROMPT = """是否将这份资料加入知识库候选池？
-[Y] 是：允许后续提炼为 Concept/MOC
-[N] 否：仅保存为 Source 资料
+KNOWLEDGE_PROMPT = """是否加入知识库？
+[Y] 是：以后可以整理成概念或主题导航
+[N] 否：只保存原始文章/学习资料
 [C] 取消"""
 
 

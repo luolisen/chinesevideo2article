@@ -89,7 +89,7 @@ cv2a --help
 cv2a "https://www.bilibili.com/video/..."
 ```
 
-知识库候选池选择：
+知识库选择：
 
 ```bash
 cv2a "URL" --knowledge include
@@ -265,9 +265,9 @@ tags:
 
 字段映射是固定的：`title > fulltitle > id`；`webpage_url > original_url > 输入 URL`；`id` 直接作为 `source_id`；`uploader > channel > creator` 作为作者；`upload_date > timestamp` 转为 `YYYY-MM-DD`（timestamp 按 UTC 日期转换）；只有 yt-dlp 明确返回 BiliBili extractor 时才写入 `platform: bilibili`。缺失或无法验证的可选字段省略，`topics` 始终为空数组。frontmatter 不写 cookie、headers、token、绝对本地路径或完整原始 metadata。
 
-`knowledge: include` 表示允许后续 Wiki Agent 提炼 Concept/MOC；`knowledge: exclude` 表示只保留 Source。两者 acquisition、Whisper、chunked article generation 和正文完全相同，只改变 frontmatter 选择。`status` 由 CV2A 固定写为 `raw`；CV2A 不自行写入 `processed` 或 `needs_review`。后续知识编译流程负责更新状态。
+`knowledge: include` 表示以后可以整理为概念或主题导航；`knowledge: exclude` 表示只保留 Source。两者 acquisition、Whisper、chunked article generation 和正文完全相同，只改变 frontmatter 选择。`status` 由 CV2A 固定写为 `raw`；CV2A 不自行写入 `processed` 或 `needs_review`。后续知识库维护流程负责更新状态。
 
-进入 `Sources/CV2A` 只表示保留忠实来源文章，不表示这篇资料一定会被提炼成 Concept 或 MOC。CV2A 只生成 `type: source` 的忠实来源文章，不自动生成 Concepts、Maps、MOC、Project、主题分类或内部链接。
+进入 `Sources/CV2A` 只表示保留忠实来源文章，不表示这篇资料一定会被整理成概念或主题导航。CV2A 只生成 `type: source` 的忠实来源文章，不自动生成 Concepts、Maps、Project、主题分类或内部链接。
 
 Obsidian 目录配置优先级为：
 

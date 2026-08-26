@@ -166,9 +166,9 @@ def ask_knowledge_curses(
     if explicit is not None:
         return validate_knowledge(explicit), "explicit"
     height, _ = stdscr.getmaxyx()
-    put(stdscr, height - 8, "是否将这份资料加入知识库候选池？")
-    put(stdscr, height - 7, "[Y] 是：允许后续提炼为 Concept/MOC")
-    put(stdscr, height - 6, "[N] 否：仅保存为 Source 资料")
+    put(stdscr, height - 8, "是否加入知识库？")
+    put(stdscr, height - 7, "[Y] 是：以后可以整理成概念或主题导航")
+    put(stdscr, height - 6, "[N] 否：只保存原始文章/学习资料")
     put(stdscr, height - 5, "[C] 取消")
     stdscr.refresh()
     while True:
@@ -508,7 +508,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--knowledge",
         type=argparse_knowledge,
         choices=("include", "exclude"),
-        help="知识库候选池选择；缺省时交互询问，非交互默认为 exclude",
+        help="知识库选择；缺省时交互询问，非交互默认为 exclude",
     )
     parser.add_argument(
         "--obsidian-dir",
